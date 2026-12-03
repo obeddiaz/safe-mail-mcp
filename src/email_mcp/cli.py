@@ -1,0 +1,126 @@
+import argparse
+import json
+import sys
+import time
+
+
+class ProgressBar:
+    """Barra simple en stderr: etapa, porcentaje, velocidad y tiempo restante."""
+
+    def __init__(self, width: int = 30):
+        self.width = width
+        self.stage = None
+        self.t0 = 0.0
+        self.active = False
+
+    def __call__(self, stage: str, done: int, total: int | None) -> None:
+        now = time.monotonic()
+        if stage != self.stage:
+            self.finish()
+            self.stage, self.t0 = stage, now
+        self.active = True
+        if total is None:
+            line = f"{stage}: {done:,} mensajes"
+        else:
+            frac = done / total if total else 1.0
+            fill = int(self.width * frac)
+            elapsed = now - self.t0
+            rate = done / elapsed if elapsed > 0 else 0
+            eta = (total - done) / rate if rate > 0 else 0
+            line = (
+                f"{stage}: [{'█' * fill}{'░' * (self.width - fill)}] {frac:6.1%} "
+                f"{done:,}/{total:,}  {rate:4.0f}/s  quedan {_fmt(eta)}"
+            )
+        print(f"\r{line}\033[K", end="", file=sys.stderr, flush=True)
+
+    def finish(self) -> None:
+        if self.active:
+            print(file=sys.stderr)
+            self.active = False
+
+
+def _fmt(sec: float) -> str:
+    sec = int(sec)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}h{m:02d}m" if h else f"{m}m{s:02d}s"
+
+
+def _sync_loop(interval: int) -> None:
+    """Bucle para el Pi: sincroniza (completa si falta, luego incremental) cada `interval` segundos."""
+    from . import gmail, store
+
+    def log(msg):
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
+
+    last = {"n": -1}
+
+    def progress(stage, done, total):
+        # Una línea cada 500 mensajes, para seguir el avance con `docker compose logs -f`
+        if total and (done // 500 != last["n"] or done == total):
+            last["n"] = done // 500
+            log(f"{stage}: {done:,}/{total:,} ({done / total:.0%})")
+
+    while True:
+        try:
+            con = store.connect()
+            res = gmail.sync(gmail.service(), con, max_fetch=10**9, progress=progress)
+            log(f"sync ok: {json.dumps(res, ensure_ascii=False)}")
+        except gmail.SyncBusy:
+            log("otra sincronización en curso; se reintenta en el próximo ciclo")
+        except gmail.AuthRequired as e:
+            log(f"ERROR de autenticación: {e}")
+        except Exception as e:  # red caída, cuota, etc.: seguir intentando
+            log(f"ERROR: {type(e).__name__}: {e}")
+        time.sleep(interval)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="email-mcp")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("auth", help="Iniciar sesión (abre el navegador)").add_argument("provider", choices=["gmail"])
+    sub.add_parser("sync", help="Sincronización completa con progreso").add_argument("provider", choices=["gmail"])
+    sub.add_parser("status", help="Estado del índice local")
+    sv = sub.add_parser("serve", help="Arrancar el servidor MCP (stdio local, o --http remoto con OAuth)")
+    sv.add_argument("--http", action="store_true", help="Modo remoto: HTTP + verificación de tokens OAuth")
+    sl = sub.add_parser("sync-loop", help="Sincronizar periódicamente (para el servidor remoto)")
+    sl.add_argument("--interval", type=int, default=900, help="Segundos entre sincronizaciones (default 900)")
+    args = p.parse_args()
+
+    if args.cmd == "serve":
+        if args.http:
+            from .remote import main as remote_main
+            remote_main()
+        else:
+            from .server import mcp
+            mcp.run()
+        return
+
+    from . import gmail, store
+
+    if args.cmd == "auth":
+        svc = gmail.service(interactive=True)
+        prof = gmail.execute(svc.users().getProfile(userId="me"))
+        print(f"✔ Gmail autorizado: {prof['emailAddress']} ({prof['messagesTotal']} mensajes)")
+    elif args.cmd == "sync":
+        svc = gmail.service()
+        con = store.connect()
+        bar = ProgressBar()
+        # Una sola pasada; cada lote se guarda, así que Ctrl+C es seguro y al relanzar continúa.
+        try:
+            res = gmail.sync(svc, con, max_fetch=10**9, progress=bar)
+        except KeyboardInterrupt:
+            bar.finish()
+            print("Interrumpido. Lo descargado quedó guardado; vuelve a ejecutar para continuar.", file=sys.stderr)
+            sys.exit(130)
+        bar.finish()
+        print(json.dumps(res, ensure_ascii=False))
+    elif args.cmd == "sync-loop":
+        _sync_loop(args.interval)
+    elif args.cmd == "status":
+        from .server import index_status
+        print(json.dumps(index_status(), ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,8 @@
+.venv
+.git
+__pycache__
+*.sqlite3*
+*credentials*.json
+*token*.json
+site
+deploy

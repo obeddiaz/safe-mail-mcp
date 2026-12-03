@@ -1,0 +1,36 @@
+# MCP de correo en el Pi. Ejecutar desde esta carpeta: docker compose up -d --build
+# Dos servicios con la misma imagen:
+#   email-mcp       -> servidor MCP por HTTP con OAuth (solo accesible vía Nginx Proxy Manager)
+#   email-mcp-sync  -> sincronización incremental periódica con Gmail
+x-common: &common
+  image: email-mcp:local
+  restart: unless-stopped
+  env_file: .env
+  volumes:
+    - "./data:/data"          # google_credentials.json, google_token.json, index.sqlite3
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  email-mcp:
+    <<: *common
+    build:
+      context: ../../..
+    container_name: email-mcp
+    command: ["email-mcp", "serve", "--http"]
+    networks: [npm]           # sin "ports": NPM llega por http://email-mcp:8000
+
+  email-mcp-sync:
+    <<: *common
+    container_name: email-mcp-sync
+    command: ["email-mcp", "sync-loop", "--interval", "900"]
+    depends_on: [email-mcp]   # asegura que la imagen se construya primero
+
+networks:
+  npm:
+    external: true
+    name: ${NPM_NETWORK}

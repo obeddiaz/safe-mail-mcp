@@ -1,0 +1,28 @@
+# Pocket ID: proveedor de identidad (OIDC) con login SOLO por passkey (YubiKey).
+# Docs: https://pocket-id.org/docs/setup/installation
+#
+# Sin "ports": no se publica ningún puerto en el Pi. Solo Nginx Proxy Manager lo alcanza,
+# por la red de Docker compartida (NPM_NETWORK en .env), con la dirección http://pocket-id:1411
+services:
+  pocket-id:
+    image: ghcr.io/pocket-id/pocket-id:v2
+    container_name: pocket-id
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - "./data:/app/data"
+    networks:
+      - npm
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/app/pocket-id", "healthcheck"]
+      interval: 1m30s
+      timeout: 5s
+      retries: 2
+      start_period: 10s
+
+networks:
+  npm:
+    external: true
+    name: ${NPM_NETWORK}
