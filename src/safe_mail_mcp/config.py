@@ -8,7 +8,11 @@ DB_PATH = CONFIG_DIR / "index.sqlite3"
 
 # gmail.modify: leer metadatos, etiquetar, archivar. NO permite borrar definitivamente ni (por diseño
 # de este servidor) se usa para enviar. Nunca usar https://mail.google.com/ (acceso total).
-GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
+# gmail.settings.basic: crear los filtros de Gmail que salen de las reglas guardadas (no da acceso a correos).
+SCOPE_MODIFY = "https://www.googleapis.com/auth/gmail.modify"
+SCOPE_SETTINGS = "https://www.googleapis.com/auth/gmail.settings.basic"
+# Lo que se pide al autorizar. Un token ya guardado se usa con los permisos que realmente tiene.
+GMAIL_SCOPES = [SCOPE_MODIFY, SCOPE_SETTINGS]
 
 
 def ensure_dir() -> None:

@@ -105,6 +105,12 @@ def main() -> None:
         svc = gmail.service(interactive=True)
         prof = gmail.execute(svc.users().getProfile(userId="me"))
         print(f"✔ Gmail autorizado: {prof['emailAddress']} ({prof['messagesTotal']} mensajes)")
+        granted = set(gmail.get_credentials().scopes or [])
+        from .config import GMAIL_SCOPES
+        for scope in GMAIL_SCOPES:
+            print(f"  {'✔' if scope in granted else '✘'} {scope.rsplit('/', 1)[-1]}")
+        if not set(GMAIL_SCOPES) <= granted:
+            print("  Falta un permiso: en la pantalla de Google hay que marcar todas las casillas. Vuelve a ejecutar.")
     elif args.cmd == "sync":
         svc = gmail.service()
         con = store.connect()

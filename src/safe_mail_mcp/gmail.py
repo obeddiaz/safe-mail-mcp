@@ -23,7 +23,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 from . import store
-from .config import CONFIG_DIR, GMAIL_SCOPES, GOOGLE_CREDENTIALS, GOOGLE_TOKEN, ensure_dir
+from .config import CONFIG_DIR, GMAIL_SCOPES, GOOGLE_CREDENTIALS, GOOGLE_TOKEN, SCOPE_SETTINGS, ensure_dir
 from .sanitize import clean, decode_mime
 
 ACCOUNT = "gmail"
@@ -64,7 +64,9 @@ def _save_token(creds: Credentials) -> None:
 def get_credentials(interactive: bool = False) -> Credentials:
     creds = None
     if GOOGLE_TOKEN.exists():
-        creds = Credentials.from_authorized_user_file(str(GOOGLE_TOKEN), GMAIL_SCOPES)
+        # Sin `scopes`: se usan los permisos guardados en el token. Pedir aquí permisos que el token no
+        # tiene haría que Google rechazara la renovación y se cortara la sincronización.
+        creds = Credentials.from_authorized_user_file(str(GOOGLE_TOKEN))
     if creds and creds.valid:
         return creds
     if creds and creds.expired and creds.refresh_token:
@@ -85,6 +87,11 @@ def get_credentials(interactive: bool = False) -> Credentials:
     creds = flow.run_local_server(port=0, open_browser=True)
     _save_token(creds)
     return creds
+
+
+def has_settings_scope() -> bool:
+    """True if the saved token can manage Gmail filters (gmail.settings.basic)."""
+    return SCOPE_SETTINGS in (get_credentials().scopes or [])
 
 
 def service(interactive: bool = False):
