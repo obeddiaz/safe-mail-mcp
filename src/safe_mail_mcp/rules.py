@@ -1,0 +1,276 @@
+"""Saved rules: evaluated against the local index, they only ever produce a PLAN.
+
+Nothing here talks to Gmail's modify endpoints: run() returns label groups that the server
+stores as a plan, and apply_action applies it after the user confirms.
+
+Two guards hold no matter how a rule is written:
+  1. A rule that adds Cleanup or Suspicious never touches mail from addresses the user has written to.
+  2. A rule that archives never archives a message whose subject looks like a security notice or a
+     login code, or that already carries the Security / Security/Codes label.
+"""
+
+import re
+import secrets
+import time
+from datetime import datetime
+
+from pydantic import BaseModel, Field
+
+from . import gmail, query, store
+from .sanitize import clean
+
+# Codes: the user's terms (code, verification, OTP, one-time) only inside phrases that real code
+# e-mails use. Bare "code" / "your code" / "verification" match promos, webinars and blog posts.
+CODES_RE = (
+    r"\b(otp|one[- ]time (pass(word|code)?|code|pin)|"
+    r"(security|login|log[- ]in|sign[- ]in|access|confirmation|authentication|2fa|verification|one[- ]time) code|"
+    r"\d{4,8} is your( \w+)? code|"
+    r"(e-?mail|account|identity|login|sign[- ]in|2-step|two[- ]step|2fa) verification|"
+    r"verification (code|required|needed|link|pending)|verify your (e-?mail|account|identity|login)|"
+    r"c[oó]digo de (verificaci[oó]n|seguridad|acceso|confirmaci[oó]n)|"
+    r"verificaci[oó]n (de|en) dos pasos|verifica tu (correo|cuenta))\b"
+)
+SECURITY_RE = (
+    r"\b(password|contraseña|security alert|alerta de seguridad|new sign[- ]in|"
+    r"nuevo inicio de sesi[oó]n|inicio de sesi[oó]n detectado|sign[- ]in (attempt|detected)|"
+    r"account deletion|delete your account|eliminaci[oó]n de (tu|la) cuenta)\b"
+)
+_GUARD = re.compile(f"{CODES_RE}|{SECURITY_RE}", re.IGNORECASE)
+
+PROTECTED_TARGETS = ("cleanup", "suspicious")      # guard 1: label names (and their sub-labels)
+SECURITY_LABELS = ("security", "security/codes")   # guard 2
+
+
+class Rule(BaseModel):
+    id: str | None = Field(None, description="Omit to create; give an existing id to replace that rule")
+    name: str = Field(description="Unique name, e.g. 'Jobs/Alerts'")
+    priority: int = Field(100, description="Lower runs first. A message claimed by a stop_processing rule is not seen by later rules")
+    enabled: bool = True
+    filters: query.Filters
+    add_labels: list[str] = Field(default_factory=list)
+    remove_labels: list[str] = Field(default_factory=list)
+    archive: bool = Field(False, description="Remove from inbox")
+    mark_read: bool = False
+    mark_important: bool = False
+    stop_processing: bool = Field(True, description="Later rules skip messages this rule matched, so one message never gets conflicting labels")
+
+
+# ---------------------------------------------------------------- storage
+
+def save(con, rule: Rule) -> Rule:
+    rule = rule.model_copy(update={"name": clean(rule.name, 80)})
+    if not rule.name:
+        raise ValueError("A rule needs a name.")
+    same_name = con.execute("SELECT id FROM rules WHERE name=?", (rule.name,)).fetchone()
+    if same_name and same_name["id"] != rule.id:
+        if rule.id:
+            raise ValueError(f"Another rule is already called '{rule.name}'.")
+        rule.id = same_name["id"]  # saving by name replaces that rule
+    if rule.id and not con.execute("SELECT 1 FROM rules WHERE id=?", (rule.id,)).fetchone():
+        raise ValueError(f"Rule '{clean(rule.id, 40)}' does not exist; omit id to create a new rule.")
+    validate(rule)
+    now = int(time.time())
+    rule.id = rule.id or secrets.token_hex(4)
+    spec = rule.model_dump(exclude={"id", "name", "priority", "enabled"}, exclude_none=True)
+    con.execute(
+        "INSERT INTO rules(id,name,priority,enabled,spec,created,updated) VALUES(?,?,?,?,?,?,?) "
+        "ON CONFLICT(id) DO UPDATE SET name=excluded.name, priority=excluded.priority, "
+        "enabled=excluded.enabled, spec=excluded.spec, updated=excluded.updated",
+        (rule.id, rule.name, rule.priority, int(rule.enabled), store.dumps(spec), now, now),
+    )
+    con.commit()
+    return rule
+
+
+def _from_row(r) -> Rule:
+    return Rule(id=r["id"], name=r["name"], priority=r["priority"], enabled=bool(r["enabled"]),
+                **store.loads(r["spec"]))
+
+
+def load(con, enabled_only: bool = False) -> list[Rule]:
+    q = "SELECT * FROM rules" + (" WHERE enabled=1" if enabled_only else "") + " ORDER BY priority, name"
+    return [_from_row(r) for r in con.execute(q)]
+
+
+def get(con, rule_id: str) -> Rule:
+    r = con.execute("SELECT * FROM rules WHERE id=? OR name=?", (rule_id, rule_id)).fetchone()
+    if not r:
+        raise ValueError(f"Rule '{clean(rule_id, 40)}' does not exist; see list_rules.")
+    return _from_row(r)
+
+
+def delete(con, rule_id: str) -> Rule:
+    rule = get(con, rule_id)
+    con.execute("DELETE FROM rules WHERE id=?", (rule.id,))
+    con.commit()
+    return rule
+
+
+def export(con) -> list[dict]:
+    """Rules as plain dicts, without ids, ready for import_ on this or another account."""
+    return [r.model_dump(exclude={"id"}, exclude_none=True) for r in load(con)]
+
+
+def import_(con, items: list, replace_existing: bool = False) -> dict:
+    """Saves each rule; by default a rule whose name already exists is left as it is.
+    Everything is validated before anything is saved."""
+    parsed = [r if isinstance(r, Rule) else Rule(**r) for r in items]
+    for r in parsed:
+        validate(r)
+    existing = {r.name.lower() for r in load(con)}
+    added, replaced, skipped = [], [], []
+    for r in parsed:
+        r = r.model_copy(update={"id": None})
+        if r.name.lower() in existing:
+            if not replace_existing:
+                skipped.append(r.name)
+                continue
+            replaced.append(r.name)
+        else:
+            added.append(r.name)
+        save(con, r)
+    return {"added": added, "replaced": replaced, "skipped_existing": skipped}
+
+
+def validate(rule: Rule) -> None:
+    if not (rule.add_labels or rule.remove_labels or rule.archive or rule.mark_read or rule.mark_important):
+        raise ValueError("The rule does nothing: give add_labels, remove_labels, archive, mark_read or mark_important.")
+    if not rule.filters.model_dump(exclude_none=True):
+        raise ValueError("The rule has no filters, so it would match every message.")
+    _walk_filters(rule.filters)
+
+
+def _walk_filters(f: query.Filters) -> None:
+    if f.subject_regex:
+        store.check_regex(f.subject_regex)
+    for c in f.category or []:
+        if c.strip().lower() not in query.CATEGORIES:
+            raise ValueError(f"Unknown category '{clean(c, 40)}'.")
+    for sub in (f.any_of or []) + ([f.exclude] if f.exclude else []):
+        _walk_filters(sub)
+
+
+def missing_labels(con, rule: Rule) -> list[str]:
+    by_id, by_name = query.label_maps(con)
+    return [x for x in rule.add_labels + rule.remove_labels if x not in by_id and x.strip().lower() not in by_name]
+
+
+# ---------------------------------------------------------------- evaluation
+
+def correspondents(con) -> set[str]:
+    """Exact addresses the user has written to (To/Cc of SENT mail)."""
+    out: set[str] = set()
+    for (to,) in con.execute(
+        "SELECT to_addrs FROM messages WHERE account=? AND instr(labels, ',SENT,')>0", (gmail.ACCOUNT,)
+    ):
+        out.update(a for a in to.split(",") if a)
+    return out
+
+
+def _is_named(name: str | None, names: tuple[str, ...]) -> bool:
+    n = (name or "").lower()
+    return any(n == x or n.startswith(x + "/") for x in names)
+
+
+def _since_sql(con, since: str) -> tuple[str, list, str | None]:
+    if since == "all":
+        return "", [], None
+    if since == "last_sync":
+        cursor = store.get_state(con, "rules.cursor")
+        if cursor is None:
+            return "", [], "Rules have never been applied, so last_sync covers the whole index."
+        return " AND m.indexed_at>?", [int(cursor)], None
+    try:
+        day = int(datetime.strptime(since, "%Y-%m-%d").timestamp())
+    except ValueError:
+        raise ValueError("since must be 'last_sync', 'all' or a date YYYY-MM-DD.") from None
+    return " AND m.date>=?", [day], None
+
+
+def run(con, since: str = "last_sync", rule_ids: list[str] | None = None, sample: int = 3) -> dict:
+    """Evaluates the enabled rules and returns {"groups", "report", ...}; changes nothing."""
+    by_id, _ = query.label_maps(con)
+    rules = load(con, enabled_only=True)
+    if rule_ids:
+        wanted = {get(con, r).id for r in rule_ids}
+        rules = [r for r in rules if r.id in wanted]
+    since_sql, since_params, note = _since_sql(con, since)
+    corr = correspondents(con)
+    sec_ids = {lid for lid, n in by_id.items() if n.lower() in SECURITY_LABELS}
+
+    claimed: set[str] = set()
+    per_msg: dict[str, dict] = {}
+    report, skipped = [], []
+    for rule in rules:
+        missing = missing_labels(con, rule)
+        if missing:
+            skipped.append({"rule": rule.name, "reason": f"labels do not exist: {missing}; create them with create_labels"})
+            continue
+        add = {query.resolve_label(con, x) for x in rule.add_labels}
+        rem = {query.resolve_label(con, x) for x in rule.remove_labels}
+        if rule.archive:
+            rem.add("INBOX")
+        if rule.mark_read:
+            rem.add("UNREAD")
+        if rule.mark_important:
+            add.add("IMPORTANT")
+        protect = any(_is_named(by_id.get(x), PROTECTED_TARGETS) for x in add)
+        archives = "INBOX" in rem
+
+        w, p = query.where(con, rule.filters)
+        rows = con.execute(
+            f"SELECT m.id, m.from_addr, m.subject, m.labels FROM messages m WHERE {w}{since_sql} ORDER BY m.date DESC",
+            p + since_params,
+        ).fetchall()
+        matched = guarded_sender = guarded_security = 0
+        for r in rows:
+            if r["id"] in claimed:
+                continue
+            matched += 1
+            labels = {x for x in r["labels"].split(",") if x}
+            if protect and r["from_addr"] in corr:
+                guarded_sender += 1
+                continue
+            if archives and (labels & sec_ids or _GUARD.search(r["subject"] or "")):
+                guarded_security += 1
+                continue
+            if rule.stop_processing:
+                claimed.add(r["id"])
+            pm = per_msg.setdefault(r["id"], {"add": set(), "remove": set(), "rules": [], "labels": labels})
+            # Earlier (higher-priority) rules win: a later rule cannot undo what an earlier one decided.
+            pm["add"] |= {x for x in add if x not in pm["remove"]}
+            pm["remove"] |= {x for x in rem if x not in pm["add"]}
+            pm["rules"].append(rule.name)
+        report.append({"rule": rule.name, "rule_id": rule.id, "matched": matched,
+                       "skipped_wrote_to_sender": guarded_sender, "skipped_security_subject": guarded_security})
+
+    # Keep only real changes, grouped by identical change so each group is one batchModify.
+    groups: dict[tuple, list[str]] = {}
+    changed_by_rule: dict[str, list[str]] = {}
+    for mid, pm in per_msg.items():
+        add = sorted(pm["add"] - pm["labels"])
+        rem = sorted(pm["remove"] & pm["labels"])
+        if not add and not rem:
+            continue
+        groups.setdefault((tuple(add), tuple(rem)), []).append(mid)
+        changed_by_rule.setdefault(pm["rules"][0], []).append(mid)
+
+    for item in report:
+        ids = changed_by_rule.get(item["rule"], [])
+        item["will_change"] = len(ids)
+        if ids and sample:
+            item["sample"] = _samples(con, ids[:sample])
+    return {
+        "groups": [{"ids": ids, "add": list(a), "remove": list(r)} for (a, r), ids in groups.items()],
+        "report": report,
+        "skipped_rules": skipped,
+        "note": note,
+    }
+
+
+def _samples(con, ids: list[str]) -> list[str]:
+    q = f"SELECT date, from_addr, subject FROM messages WHERE account=? AND id IN ({','.join('?' * len(ids))}) ORDER BY date DESC"
+    return [
+        f"{datetime.fromtimestamp(r['date']):%Y-%m-%d} {r['from_addr']} | {clean(r['subject'], 70)}"
+        for r in con.execute(q, [gmail.ACCOUNT, *ids])
+    ]

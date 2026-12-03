@@ -1,8 +1,11 @@
 """Índice local en SQLite: solo metadatos, nunca cuerpos."""
 
+import functools
 import json
 import os
+import re
 import sqlite3
+import time
 
 from . import config
 from .config import ensure_dir
@@ -40,6 +43,10 @@ CREATE TABLE IF NOT EXISTS plans(
     id TEXT PRIMARY KEY, created INTEGER, account TEXT, description TEXT,
     ids TEXT, add_labels TEXT, remove_labels TEXT, applied INTEGER DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS rules(
+    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, priority INTEGER NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1, spec TEXT NOT NULL, created INTEGER, updated INTEGER
+);
 CREATE TABLE IF NOT EXISTS actions(
     id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT, ts INTEGER, account TEXT,
     description TEXT, changes TEXT, undone INTEGER DEFAULT 0
@@ -59,6 +66,7 @@ def connect() -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     # WAL: Claude puede leer el índice mientras el sync de la terminal escribe.
     con.execute("PRAGMA journal_mode=WAL")
+    con.create_function("regexp", 2, _regexp, deterministic=True)
     con.executescript(SCHEMA)
     _migrate(con)
     os.chmod(config.DB_PATH, 0o600)
@@ -72,6 +80,11 @@ MIGRATIONS = [
     # different messages different changes (rules engine). Legacy plans use ids/add_labels/remove_labels.
     ("plans", "kind", "TEXT NOT NULL DEFAULT 'labels'"),
     ("plans", "groups", "TEXT"),
+    # meta: JSON with extra data for apply_action (e.g. the rules cursor to advance).
+    ("plans", "meta", "TEXT"),
+    # indexed_at: when this server first stored the message; run_rules(since='last_sync') uses it,
+    # so mail that arrives late with an old date is still caught. NULL for rows from before this column.
+    ("messages", "indexed_at", "INTEGER"),
 ]
 
 
@@ -97,10 +110,29 @@ def set_state(con, key, value):
 
 
 def upsert_message(con, row: dict):
+    # Keeps the first indexed_at when a message is fetched again.
     con.execute(
-        f"INSERT OR REPLACE INTO messages({','.join(COLUMNS)}) VALUES({','.join('?' * len(COLUMNS))})",
-        [row[c] for c in COLUMNS],
+        f"INSERT OR REPLACE INTO messages({','.join(COLUMNS)}, indexed_at) "
+        f"VALUES({','.join('?' * len(COLUMNS))}, COALESCE("
+        "(SELECT indexed_at FROM messages WHERE account=? AND id=?), ?))",
+        [*(row[c] for c in COLUMNS), row["account"], row["id"], row.get("indexed_at") or int(time.time())],
     )
+
+
+@functools.lru_cache(maxsize=256)
+def _compiled(pattern: str) -> re.Pattern:
+    return re.compile(pattern, re.IGNORECASE)
+
+
+def check_regex(pattern: str) -> None:
+    try:
+        _compiled(pattern)
+    except re.error as e:
+        raise ValueError(f"Invalid regular expression {pattern!r}: {e}") from None
+
+
+def _regexp(pattern, value) -> int:
+    return int(bool(value) and _compiled(pattern).search(value) is not None)
 
 
 def delete_messages(con, account, ids):

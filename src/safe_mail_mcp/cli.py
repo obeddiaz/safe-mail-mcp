@@ -81,6 +81,9 @@ def main() -> None:
     sub.add_parser("auth", help="Iniciar sesión (abre el navegador)").add_argument("provider", choices=["gmail"])
     sub.add_parser("sync", help="Sincronización completa con progreso").add_argument("provider", choices=["gmail"])
     sub.add_parser("status", help="Estado del índice local")
+    rl = sub.add_parser("rules", help="Saved rules: list, export to JSON, import from JSON (never touches Gmail)")
+    rl.add_argument("action", choices=["list", "export", "import"])
+    rl.add_argument("file", nargs="?", help="JSON file for import (export prints to stdout)")
     sv = sub.add_parser("serve", help="Arrancar el servidor MCP (stdio local, o --http remoto con OAuth)")
     sv.add_argument("--http", action="store_true", help="Modo remoto: HTTP + verificación de tokens OAuth")
     sl = sub.add_parser("sync-loop", help="Sincronizar periódicamente (para el servidor remoto)")
@@ -117,6 +120,19 @@ def main() -> None:
         print(json.dumps(res, ensure_ascii=False))
     elif args.cmd == "sync-loop":
         _sync_loop(args.interval)
+    elif args.cmd == "rules":
+        from . import rules
+        con = store.connect()
+        if args.action == "export":
+            print(json.dumps(rules.export(con), ensure_ascii=False, indent=1))
+        elif args.action == "import":
+            if not args.file:
+                p.error("rules import needs a JSON file")
+            with open(args.file, encoding="utf-8") as fh:
+                print(json.dumps(rules.import_(con, json.load(fh)), ensure_ascii=False))
+        else:
+            for r in rules.load(con):
+                print(f"{r.priority:>4}  {'on ' if r.enabled else 'off'}  {r.name}")
     elif args.cmd == "status":
         from .server import index_status
         print(json.dumps(index_status(), ensure_ascii=False, indent=2))
