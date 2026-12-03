@@ -141,6 +141,39 @@ def missing_labels(con, rule: Rule) -> list[str]:
     return [x for x in rule.add_labels + rule.remove_labels if x not in by_id and x.strip().lower() not in by_name]
 
 
+# ---------------------------------------------------------------- label renames
+
+def _rename_in_filters(f: query.Filters, mapping: dict[str, str]) -> query.Filters:
+    upd: dict = {}
+    for fld in ("has_label", "not_label"):
+        v = getattr(f, fld)
+        if v and v.strip().lower() in mapping:
+            upd[fld] = mapping[v.strip().lower()]
+    if f.any_of:
+        upd["any_of"] = [_rename_in_filters(b, mapping) for b in f.any_of]
+    if f.exclude:
+        upd["exclude"] = _rename_in_filters(f.exclude, mapping)
+    return f.model_copy(update=upd)
+
+
+def rename_label_refs(con, mapping: dict[str, str], dry_run: bool = False) -> list[str]:
+    """Replaces label names in saved rules (actions and has_label/not_label conditions, nested too).
+    mapping: old name -> new name, case-insensitive on the old side. Returns the rules that change."""
+    low = {k.lower(): v for k, v in mapping.items()}
+    changed = []
+    for r in load(con):
+        new = r.model_copy(update={
+            "add_labels": [low.get(x.lower(), x) for x in r.add_labels],
+            "remove_labels": [low.get(x.lower(), x) for x in r.remove_labels],
+            "filters": _rename_in_filters(r.filters, low),
+        })
+        if new.model_dump() != r.model_dump():
+            changed.append(r.name)
+            if not dry_run:
+                save(con, new)
+    return changed
+
+
 # ---------------------------------------------------------------- description
 
 _PRESET_TEXT = {"codes": "subject looks like a login/verification code",

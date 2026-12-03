@@ -100,6 +100,15 @@ class _Labels:
             {"id": i, "name": n, "type": "system" if i.isupper() else "user"} for i, n in self.g.label_names.items()
         ]})
 
+    def patch(self, userId, id, body):
+        def run():
+            if self.g.fail_with:
+                raise self.g.fail_with
+            self.g.label_names[id] = body["name"]
+            self.g.calls.append(("labels.patch", id, body["name"]))
+            return {"id": id, "name": body["name"]}
+        return _Req(run)
+
     def create(self, userId, body):
         def run():
             lid = f"Label_{len(self.g.label_names)}"

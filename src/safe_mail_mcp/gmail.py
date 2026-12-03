@@ -440,6 +440,10 @@ def delete_filter(svc, filter_id: str) -> None:
     execute(svc.users().settings().filters().delete(userId="me", id=filter_id))
 
 
+def rename_label(svc, label_id: str, name: str) -> dict:
+    return execute(svc.users().labels().patch(userId="me", id=label_id, body={"name": name}))
+
+
 def create_label(svc, name: str) -> dict:
     return execute(
         svc.users().labels().create(
