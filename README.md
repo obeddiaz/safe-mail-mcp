@@ -1,0 +1,183 @@
+# safe-mail-mcp
+
+Metadata-only MCP server for organizing Gmail with Claude: rules, labels, Gmail filters and cleanup.
+Every change is previewed, confirmed and undoable. It never reads message bodies and never sends mail.
+(Outlook support is planned.)
+
+It is a personal tool: one person runs it against their own mailbox, either locally (stdio) or on a
+small home server (Raspberry Pi) reachable from claude.ai over HTTPS with OAuth.
+
+## Principles
+
+| Principle | How it is enforced |
+|---|---|
+| **Metadata only** | Gmail is queried with `format=metadata`, a fixed header list and a `fields` mask without `snippet`. Bodies, snippets and attachments never reach the process. |
+| **Third-party text is data** | Sender names, subjects, list IDs and label names are cleaned of control/invisible characters, truncated, and every tool result that contains them carries a note that they are data, not instructions. |
+| **Preview → apply → undo** | Tools that change the mailbox only create a *plan* (`plan_id`). Only `apply_action` executes a plan, and it is meant to be called after the user confirms. `undo_action` reverts exactly what was changed. |
+| **Nothing destructive** | No tool sends, replies, forwards, deletes or moves mail to Trash or Spam. Labels are never deleted. Gmail filters can only label, archive, mark read or mark important. |
+| **Minimal Google permissions** | `gmail.modify` (read metadata, label, archive) and `gmail.settings.basic` (create filters). Never `https://mail.google.com/`. |
+
+Only **three tools can change Gmail**: `create_labels`, `apply_action` and `undo_action`. All others
+read the local index or create previews.
+
+## How it works
+
+```
+Gmail API ──(metadata only)──▶ local SQLite index ◀── MCP tools (search, stats, rules, plans)
+                                     │
+                       plans ──▶ apply_action (after confirmation) ──▶ Gmail
+                                     └──▶ actions log ──▶ undo_action
+```
+
+- **Local index** (`index.sqlite3`): one row per message with sender, recipients, subject, date,
+  labels, size, List-Unsubscribe/List-Id presence, bulk markers and SPF/DKIM/DMARC results.
+  Spam and Trash are indexed and marked, but left out of searches, stats, rules and plans unless a
+  filter asks for them (`in_spam`, `in_trash`).
+- **Sync**: a first full download (hours, because of Gmail quotas; run from a terminal), then fast
+  incremental syncs from Gmail's history. On the server a loop syncs every 15 minutes.
+- **Plans and actions**: a plan stores, per group of messages, the labels to add and remove. Applying
+  it records only the changes that really happened, so undo is exact.
+
+## Tools
+
+### Reading
+
+| Tool | What it does |
+|---|---|
+| `index_status()` | Totals by folder (inbox, archived, sent, drafts, trash, spam), unread, last sync. |
+| `list_labels()` | Labels with message, unread and in-inbox counts. |
+| `search(filters, include_sent, limit, offset)` | Messages matching filters (metadata only). |
+| `sender_stats(group_by, filters, …)` | Groups by sender or domain with signals: newsletter %, bulk %, auth failures, Gmail category, how often you wrote to them, sample subjects. |
+| `list_actions(limit)` | Applied actions, to review or undo. |
+| `gmail_sync()` | Pulls recent changes from Gmail into the index (does not change Gmail). |
+
+### Changing labels on messages
+
+| Tool | What it does |
+|---|---|
+| `preview_action(filters, add_labels, remove_labels, archive, mark_read)` | Creates a plan and shows count, top domains and samples. Changes nothing. |
+| `apply_action(plan_id)` | Executes any plan (labels, rules run, Gmail filter, label rename). Plans expire after 24 h. |
+| `undo_action(action_id)` | Reverts an applied action exactly. |
+| `create_labels(names)` | Creates labels (`/` nests them). |
+
+### Saved rules
+
+Rules live in the index database and are created and edited from the chat; none are hard-coded.
+
+| Tool | What it does |
+|---|---|
+| `save_rule(rule)` | Creates or replaces a rule (same name or id replaces it). |
+| `list_rules()` / `describe_rules(with_counts)` | The rules as data, or in plain language with their guards and, optionally, how many messages each matches now. |
+| `delete_rule(rule_id)` | Removes a rule definition (never mail); returns it so it can be restored. |
+| `run_rules(since, rule_ids)` | **Always a dry run**: what each rule would change, with samples, and a `plan_id` for `apply_action`. `since`: `last_sync` (messages indexed after the last applied run), `all`, or a date. |
+| `set_rules_auto_preview(enabled)` | Makes `gmail_sync` also return a rules preview (never applied). |
+| `export_rules()` / `import_rules(rules_json, replace_existing)` | Back up or copy rules as JSON. Import validates all rules before saving any. |
+
+A rule has `name`, `priority` (lower runs first), `enabled`, `filters`, and actions `add_labels`,
+`remove_labels`, `archive`, `mark_read`, `mark_important`, plus `stop_processing` (default true: later
+rules skip messages this rule took, so one message never gets conflicting labels).
+
+Guards that always apply, however a rule is written:
+
+1. A rule that adds **Cleanup** or **Suspicious** never touches mail from addresses you have written to.
+2. A rule that **archives** never archives mail whose subject looks like a security notice or a login
+   code, nor mail already labelled Security or Security/Codes.
+
+### Gmail filters
+
+| Tool | What it does |
+|---|---|
+| `export_filters_xml()` | The rules in Gmail's filter import format (Settings → Filters and Blocked Addresses → Import filters), plus which rules cannot become filters and why. |
+| `create_gmail_filter(rule_id)` | Preview of one filter with a `plan_id`; `apply_action` creates it (never twice), `undo_action` removes it. |
+
+Gmail filters only see mail when it arrives, only understand Gmail search, and have no order. So:
+rules that depend on authentication results, List-Unsubscribe, regular expressions, dates, or the
+"wrote to them" guard cannot become filters; each filter leaves out what earlier overlapping rules
+take first; archiving filters never archive security/code subjects. `run_rules` covers the rest.
+
+### Label management
+
+| Tool | What it does |
+|---|---|
+| `rename_label(label, new_name, include_sublabels)` | Preview of a rename (sub-labels too, like Gmail's UI); undo renames back. |
+| `merge_labels(source, target)` | Preview of moving every message from one label to another; the source stays, empty. |
+
+Both update saved rules that use the old name, and undo reverts those edits too.
+
+### Filters (shared by search, stats, previews and rules)
+
+`from_domain` (subdomains included), `from_addr`, `subject_contains`, `subject_any`, `subject_regex`,
+`subject_preset` (`codes` | `security`), `has_label`, `not_label`, `category` (primary, social,
+promotions, updates, forums), `no_user_labels`, `in_inbox`, `unread`, `in_spam`, `in_trash`, `after`,
+`before`, `has_list_unsubscribe`, `bulk`, `auth_fail` (DMARC fail, or SPF fail without valid DKIM),
+`gmail_query` (Gmail's own search, returns IDs only), `ids`, `any_of` (OR of nested filters),
+`exclude` (nested filter to leave out). Fields are combined with AND.
+
+## Setup
+
+Requirements: Python 3.11+, [uv](https://docs.astral.sh/uv/), a Google Cloud project with the Gmail
+API enabled and an OAuth client of type *Desktop app*.
+
+```bash
+mkdir -p ~/.config/email-mcp && cp client_secret.json ~/.config/email-mcp/google_credentials.json
+uv sync
+uv run safe-mail-mcp auth gmail     # opens Google's consent page; grant both permissions
+uv run safe-mail-mcp sync gmail     # first full download (resumable with Ctrl+C)
+uv run safe-mail-mcp status
+```
+
+Data lives in `~/.config/email-mcp` (or `$EMAIL_MCP_HOME`), with `0700`/`0600` permissions:
+`google_credentials.json`, `google_token.json`, `index.sqlite3`.
+
+### Local use (Claude Desktop, stdio)
+
+```json
+{ "mcpServers": { "email": { "command": "uv", "args": ["--directory", "/path/to/safe-mail-mcp", "run", "safe-mail-mcp", "serve"] } } }
+```
+
+### Remote use (claude.ai, HTTPS + OAuth)
+
+`safe-mail-mcp serve --http` runs the MCP over streamable HTTP at `/mcp`. Every request needs a JWT
+from your OIDC provider; signature, issuer, audience, expiry and an allow-list of subjects are
+checked. `/` and `/privacy` are public static pages for Google's OAuth consent screen. A
+step-by-step guide for a Raspberry Pi with Docker, Nginx Proxy Manager and Pocket ID is in
+[`deploy/pi/`](deploy/pi/) (in Spanish).
+
+Environment: `EMAIL_MCP_PUBLIC_URL`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `ALLOWED_SUBJECTS`,
+`EMAIL_MCP_REMOTE_WRITE` (false hides `create_labels`, `apply_action`, `undo_action`), `PORT`.
+
+### Command line
+
+| Command | What it does |
+|---|---|
+| `safe-mail-mcp auth gmail` | Always opens Google's consent page and saves a new token; prints the granted permissions. |
+| `safe-mail-mcp sync gmail` | Full or incremental sync with a progress bar. |
+| `safe-mail-mcp sync-loop --interval 900` | Periodic sync (for the server). |
+| `safe-mail-mcp status` | `index_status` as JSON. |
+| `safe-mail-mcp rules list\|export\|import FILE` | Saved rules (never touches Gmail). |
+| `safe-mail-mcp serve [--http]` | Run the MCP server. |
+
+`email-mcp` is kept as an alias of `safe-mail-mcp`.
+
+## Development
+
+```bash
+uv run pytest
+```
+
+Tests use an in-memory fake Gmail and a temporary data directory; they never reach Google or your
+real index.
+
+| Module | Role |
+|---|---|
+| `server.py` | MCP tools, plans, apply/undo |
+| `gmail.py` | Gmail API: auth, metadata fetch, sync, label and filter calls |
+| `store.py` | SQLite schema, migrations, helpers |
+| `query.py` | Filters → SQL, subject presets |
+| `rules.py` | Saved rules: storage, evaluation, guards, descriptions |
+| `gmail_filters.py` | Rules → Gmail search / filter XML |
+| `sanitize.py` | Cleaning third-party text |
+| `remote.py` | HTTP transport, JWT verification, public pages |
+| `cli.py` | Command line |
+
+Changes made in each working session are recorded in [`docs/`](docs/).
