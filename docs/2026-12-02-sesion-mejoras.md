@@ -108,7 +108,7 @@ pendiente. El detalle técnico de cada paso está en su commit (`git show <commi
   cambiar con `EMAIL_MCP_GMAIL_ACCOUNT`.
 - Los correos en Spam o Papelera enlazan a esa carpeta.
 
-### Paso 9: resumen (`<commit9>`)
+### Paso 9: resumen (`ea54edc`)
 - `digest(since, labels, per_label, advance, sync)`: correos nuevos en Jobs/Recruiters, Security,
   Finance y Review, con una línea por correo (● si no está leído, fecha, remitente, asunto y enlace a
   Gmail). Pensado para una tarea programada. No cambia nada en Gmail.
