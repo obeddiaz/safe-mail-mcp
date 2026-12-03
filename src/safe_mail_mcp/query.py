@@ -6,12 +6,12 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from . import gmail, store
+from . import providers, store
 from .sanitize import clean
 
 AUTH_FAIL_SQL = "(m.dmarc='fail' OR (m.spf IN ('fail','softfail') AND m.dkim<>'pass'))"
-CATEGORIES = {"primary": "CATEGORY_PERSONAL", "personal": "CATEGORY_PERSONAL", "social": "CATEGORY_SOCIAL",
-              "promotions": "CATEGORY_PROMOTIONS", "updates": "CATEGORY_UPDATES", "forums": "CATEGORY_FORUMS"}
+# Gmail's inbox categories: the only ones a filter can name (other providers have none).
+CATEGORIES = providers.GmailProvider.categories
 
 # Codes: the user's terms (code, verification, OTP, one-time) only inside phrases that real code
 # e-mails use. Bare "code" / "your code" / "verification" match promos, webinars and blog posts.
@@ -81,16 +81,16 @@ class Filters(BaseModel):
 Filters.model_rebuild()
 
 
-def label_maps(con):
+def label_maps(con, account: str = "gmail"):
     by_id, by_name = {}, {}
-    for r in con.execute("SELECT id, name FROM labels WHERE account=?", (gmail.ACCOUNT,)):
+    for r in con.execute("SELECT id, name FROM labels WHERE account=?", (account,)):
         by_id[r["id"]] = r["name"]
         by_name[r["name"].lower()] = r["id"]
     return by_id, by_name
 
 
-def resolve_label(con, name_or_id: str) -> str:
-    by_id, by_name = label_maps(con)
+def resolve_label(con, name_or_id: str, account: str = "gmail") -> str:
+    by_id, by_name = label_maps(con, account)
     if name_or_id in by_id:
         return name_or_id
     lid = by_name.get(name_or_id.strip().lower())
@@ -110,9 +110,10 @@ def _esc_like(s: str) -> str:
 _tmp_names = itertools.count()
 
 
-def where(con, f: Filters | None, include_sent: bool = False) -> tuple[str, list]:
+def where(con, f: Filters | None, include_sent: bool = False, account: str = "gmail") -> tuple[str, list]:
+    prov = providers.get(account)
     w = ["m.account=?"]
-    p: list = [gmail.ACCOUNT]
+    p: list = [prov.account]
     if not include_sent:
         w.append("instr(m.labels, ',SENT,')=0 AND instr(m.labels, ',DRAFT,')=0")
     # Spam and Trash are indexed but stay out of searches, stats, rules and plans unless a filter
@@ -122,7 +123,7 @@ def where(con, f: Filters | None, include_sent: bool = False) -> tuple[str, list
             w.append(f"instr(m.labels, ',{lbl},')=0")
     if f is None:
         return " AND ".join(w), p
-    cw, cp = _conditions(con, f)
+    cw, cp = _conditions(con, f, prov)
     return " AND ".join(w + cw), p + cp
 
 
@@ -133,7 +134,8 @@ def _asks(f: Filters, fld: str) -> bool:
     return any(_asks(s, fld) for s in (f.any_of or []) + ([f.exclude] if f.exclude else []))
 
 
-def _conditions(con, f: Filters) -> tuple[list[str], list]:
+def _conditions(con, f: Filters, prov: providers.Provider) -> tuple[list[str], list]:
+    account = prov.account
     w: list[str] = []
     p: list = []
     if f.from_domain:
@@ -161,22 +163,25 @@ def _conditions(con, f: Filters) -> tuple[list[str], list]:
         p.append(SUBJECT_PRESETS[f.subject_preset])
     if f.has_label:
         w.append("instr(m.labels, ?)>0")
-        p.append(f",{resolve_label(con, f.has_label)},")
+        p.append(f",{resolve_label(con, f.has_label, account)},")
     if f.not_label:
         w.append("instr(m.labels, ?)=0")
-        p.append(f",{resolve_label(con, f.not_label)},")
+        p.append(f",{resolve_label(con, f.not_label, account)},")
     if f.category:
         ids = []
         for c in f.category:
-            cid = CATEGORIES.get(c.strip().lower())
+            if not prov.categories:
+                raise ValueError(f"{prov.display} has no inbox categories; the 'category' filter is Gmail only.")
+            cid = prov.categories.get(c.strip().lower())
             if not cid:
-                raise ValueError(f"Unknown category '{clean(c, 40)}'; use one of: {', '.join(sorted(set(CATEGORIES)))}.")
+                raise ValueError(f"Unknown category '{clean(c, 40)}'; use one of: {', '.join(sorted(set(prov.categories)))}.")
             ids.append(cid)
         w.append("(" + " OR ".join("instr(m.labels, ?)>0" for _ in ids) + ")")
         p += [f",{c}," for c in ids]
     if f.no_user_labels is not None:
-        # User label IDs always start with "Label_"; system labels are upper-case words.
-        w.append(f"instr(m.labels, ',Label_'){'=' if f.no_user_labels else '>'}0")
+        # User label IDs start with the provider's prefix (Gmail "Label_"); system labels are upper-case words.
+        w.append(f"instr(m.labels, ?){'=' if f.no_user_labels else '>'}0")
+        p.append("," + prov.user_label_prefix)
     for flag, lbl in ((f.in_inbox, "INBOX"), (f.unread, "UNREAD"), (f.in_spam, "SPAM"), (f.in_trash, "TRASH")):
         if flag is not None:
             w.append(f"instr(m.labels, ',{lbl},'){'>' if flag else '='}0")
@@ -197,12 +202,7 @@ def _conditions(con, f: Filters) -> tuple[list[str], list]:
 
     id_set: set[str] | None = set(f.ids) if f.ids else None
     if f.gmail_query:
-        svc = gmail.service(interactive=False)
-        found = set(gmail.list_ids(svc, q=f.gmail_query, limit=10000))
-        known = set(store.get_labels_of(con, gmail.ACCOUNT, found))
-        missing = sorted(found - known)
-        if missing:
-            gmail.fetch_metadata(svc, con, missing)
+        found = prov.remote_search_ids(prov.client(), con, f.gmail_query)
         id_set = found if id_set is None else (id_set & found)
     if id_set is not None:
         # One temp table per filter: nested filters and several rules in one run must not share it.
@@ -213,12 +213,12 @@ def _conditions(con, f: Filters) -> tuple[list[str], list]:
     if f.any_of:
         alts = []
         for sub in f.any_of:
-            sw, sp = _conditions(con, sub)
+            sw, sp = _conditions(con, sub, prov)
             alts.append("(" + (" AND ".join(sw) or "1") + ")")
             p += sp
         w.append("(" + " OR ".join(alts) + ")")
     if f.exclude is not None:
-        ew, ep = _conditions(con, f.exclude)
+        ew, ep = _conditions(con, f.exclude, prov)
         if ew:
             w.append("NOT (" + " AND ".join(ew) + ")")
             p += ep

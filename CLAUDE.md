@@ -36,6 +36,8 @@ descriptions are in English; the deployment guides (`deploy/pi/*.md`) and sessio
 | Path | Role |
 |---|---|
 | `src/safe_mail_mcp/server.py` | MCP tools, plans (`_create_plan`, `apply_action` dispatch by plan `kind`), undo, tool registration (`READ_TOOLS`, `WRITE_TOOLS`), `_friendly_errors` (expected errors → `ToolError`) |
+| `src/safe_mail_mcp/providers.py` | `Provider` interface, registry `PROVIDERS` / `get(account)`, `Account` Literal (tool param), `GmailProvider`, Gmail links, `account_key` |
+| `src/safe_mail_mcp/errors.py` | `AuthRequired`, `SyncBusy` shared by providers (`gmail.AuthRequired` is the same class) |
 | `src/safe_mail_mcp/gmail.py` | Gmail API: auth (token loaded with its own scopes; `authorize()` always opens consent), metadata fetch with adaptive rate, full + incremental (history) sync, label/filter calls |
 | `src/safe_mail_mcp/store.py` | SQLite schema, additive migrations (`MIGRATIONS`), `regexp` SQL function |
 | `src/safe_mail_mcp/query.py` | `Filters` model → SQL; subject presets (`codes`, `security`) as regex and as Gmail phrases |
@@ -53,8 +55,13 @@ Key data model facts:
 - `messages.labels` is `",ID1,ID2,"` (searched with `instr`). System labels are upper-case
   (`INBOX`, `UNREAD`, `SENT`, `DRAFT`, `SPAM`, `TRASH`, `IMPORTANT`, `CATEGORY_*`); user labels start with `Label_`.
 - Spam and Trash are indexed but excluded by default in `query.where` unless `in_spam`/`in_trash` is asked.
-- Every table has an `account` column except `rules`; state keys are `gmail.*`, plus `rules.cursor`,
-  `rules.auto_preview`, `digest.*` (not per account yet).
+- Every table has an `account` column except `rules`: rules are shared by all accounts, with an optional
+  `accounts` scope in the rule (label names resolve per account). Provider state keys are `gmail.*`;
+  per-account settings go through `providers.account_key`: Gmail keeps `rules.cursor`, `rules.auto_preview`,
+  `digest.*`, other accounts get `<account>.rules.cursor` etc.
+- Every provider writes the canonical system label ids (`INBOX`, `UNREAD`, `SENT`, ...) into the index.
+  Tools take `account` (default `"gmail"`); plans/actions carry their account, so apply/undo pick the provider.
+- Providers call their API module at call time (`gmail.sync(...)`), because tests monkeypatch those functions.
 - Plans: `kind` in `labels` (groups of `{ids, add, remove}`), `gmail_filter`, `label_rename`; `meta` JSON.
   `actions.changes` records only effective changes so undo is exact.
 

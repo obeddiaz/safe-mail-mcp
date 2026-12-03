@@ -40,6 +40,13 @@ Gmail API ──(metadata only)──▶ local SQLite index ◀── MCP tools 
 
 ## Tools
 
+**Accounts.** The tools that work on one mailbox take `account` (today only `"gmail"`, the default,
+so calls without it behave as always). `index_status()` without `account` covers every account;
+`list_actions(account)` can filter by account. `apply_action` and `undo_action` take the account from
+the plan or action. Each provider (`providers.py`) writes the same system label ids (`INBOX`, `UNREAD`,
+`SENT`, `DRAFT`, `SPAM`, `TRASH`, `IMPORTANT`) into the index, so filters, rules and the digest are shared.
+Outlook is being added as a second provider (see [`docs/outlook-plan.md`](docs/outlook-plan.md)).
+
 ### Reading
 
 | Tool | What it does |
@@ -81,7 +88,10 @@ Rules live in the index database and are created and edited from the chat; none 
 
 A rule has `name`, `priority` (lower runs first), `enabled`, `filters`, and actions `add_labels`,
 `remove_labels`, `archive`, `mark_read`, `mark_important`, plus `stop_processing` (default true: later
-rules skip messages this rule took, so one message never gets conflicting labels).
+rules skip messages this rule took, so one message never gets conflicting labels), and optional
+`accounts` (e.g. `["gmail"]`; omitted = every account). Rules are shared by all accounts: label names
+are looked up in each account, a rule with a Gmail-only condition (`category`, `gmail_query`) is skipped
+elsewhere with the reason, and each account keeps its own `last_sync` cursor and auto-preview setting.
 
 Guards that always apply, however a rule is written:
 
@@ -179,7 +189,10 @@ real index.
 | Module | Role |
 |---|---|
 | `server.py` | MCP tools, plans, apply/undo |
+| `providers.py` | Provider interface and registry (`account` → provider); Gmail provider, Gmail links |
 | `gmail.py` | Gmail API: auth, metadata fetch, sync, label and filter calls |
+| `errors.py` | Errors shared by providers (`AuthRequired`, `SyncBusy`) |
+| `digest.py` | Digest of new mail in key labels |
 | `store.py` | SQLite schema, migrations, helpers |
 | `query.py` | Filters → SQL, subject presets |
 | `rules.py` | Saved rules: storage, evaluation, guards, descriptions |

@@ -47,8 +47,10 @@ def _fmt(sec: float) -> str:
 
 
 def _sync_loop(interval: int) -> None:
-    """Bucle para el Pi: sincroniza (completa si falta, luego incremental) cada `interval` segundos."""
-    from . import gmail, store
+    """Bucle para el Pi: sincroniza cada cuenta (completa si falta, luego incremental) cada `interval`
+    segundos. Un fallo en una cuenta no impide sincronizar las demás."""
+    from . import providers, store
+    from .errors import AuthRequired, SyncBusy
 
     def log(msg):
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
@@ -61,17 +63,20 @@ def _sync_loop(interval: int) -> None:
             last["n"] = done // 500
             log(f"{stage}: {done:,}/{total:,} ({done / total:.0%})")
 
+    several = len(providers.PROVIDERS) > 1
     while True:
-        try:
-            con = store.connect()
-            res = gmail.sync(gmail.service(), con, max_fetch=10**9, progress=progress)
-            log(f"sync ok: {json.dumps(res, ensure_ascii=False)}")
-        except gmail.SyncBusy:
-            log("otra sincronización en curso; se reintenta en el próximo ciclo")
-        except gmail.AuthRequired as e:
-            log(f"ERROR de autenticación: {e}")
-        except Exception as e:  # red caída, cuota, etc.: seguir intentando
-            log(f"ERROR: {type(e).__name__}: {e}")
+        for prov in providers.PROVIDERS.values():
+            tag = f"[{prov.account}] " if several else ""
+            try:
+                con = store.connect()
+                res = prov.sync(prov.client(), con, max_fetch=10**9, progress=progress)
+                log(f"{tag}sync ok: {json.dumps(res, ensure_ascii=False)}")
+            except SyncBusy:
+                log(f"{tag}otra sincronización en curso; se reintenta en el próximo ciclo")
+            except AuthRequired as e:
+                log(f"{tag}ERROR de autenticación: {e}")
+            except Exception as e:  # red caída, cuota, etc.: seguir intentando
+                log(f"{tag}ERROR: {type(e).__name__}: {e}")
         time.sleep(interval)
 
 

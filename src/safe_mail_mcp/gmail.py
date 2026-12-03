@@ -28,6 +28,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 from . import store
+from .errors import AuthRequired, SyncBusy  # noqa: F401 - re-exported as gmail.AuthRequired / gmail.SyncBusy
 from .config import CONFIG_DIR, GMAIL_SCOPES, GOOGLE_CREDENTIALS, GOOGLE_TOKEN, SCOPE_SETTINGS, ensure_dir
 from .sanitize import clean, decode_mime
 
@@ -51,10 +52,6 @@ RATE_START = 4.0    # mensajes/segundo
 RATE_MIN = 0.5
 RATE_MAX = 4.5
 RATE_STEP = 0.25
-
-
-class AuthRequired(RuntimeError):
-    pass
 
 
 # ---------------------------------------------------------------- auth
@@ -297,10 +294,6 @@ def sync_labels(svc, con) -> None:
 
 
 # ---------------------------------------------------------------- sync
-
-class SyncBusy(RuntimeError):
-    pass
-
 
 def sync(svc, con, max_fetch: int = 2000, progress=None) -> dict:
     """Sincroniza; solo un proceso a la vez (candado de archivo) para no gastar cuota doble."""

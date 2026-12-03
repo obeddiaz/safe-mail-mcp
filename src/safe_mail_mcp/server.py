@@ -1,20 +1,21 @@
 """Servidor MCP: organizar correo usando solo metadatos."""
 
 import functools
-import os
 import secrets
 import time
 from collections import Counter
 from datetime import datetime
-from urllib.parse import quote
+from typing import Annotated
 
 from googleapiclient.errors import HttpError
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from . import digest as digest_mod
-from . import gmail, gmail_filters, query, rules, store
+from . import gmail, gmail_filters, providers, query, rules, store
+from .errors import AuthRequired, SyncBusy
 from .sanitize import clean
 
 INSTRUCTIONS = """Organizador de correo que trabaja SOLO con metadatos (remitente, asunto, fecha, etiquetas, encabezados técnicos).
@@ -50,29 +51,33 @@ _resolve_label = query.resolve_label
 _where = query.where
 
 
+# Which mailbox a tool works on. Every tool defaults to Gmail, so calls without it behave as before.
+AccountArg = Annotated[providers.Account, Field(description="Mailbox to use (default 'gmail').")]
+
+_gmail_account = providers.gmail_account
+gmail_link = providers.gmail_link
+
+
 def _svc():
     return gmail.service(interactive=False)
 
 
-def _gmail_account(con) -> str:
-    """Which signed-in Gmail account a link opens: EMAIL_MCP_GMAIL_ACCOUNT (an address or an index
-    like 0), else the mailbox address learnt at sync time, else the first account (0). An address is
-    safer than an index: with several accounts signed in, /u/0 may be a different one."""
-    return os.environ.get("EMAIL_MCP_GMAIL_ACCOUNT", "").strip() or store.get_state(con, "gmail.address") or "0"
+def _client(prov: providers.Provider):
+    """API client for a provider. Gmail goes through _svc so tests can swap in the fake."""
+    return _svc() if prov.account == gmail.ACCOUNT else prov.client()
 
 
-def gmail_link(account: str, thread_id: str, labels) -> str:
-    folder = "spam" if "SPAM" in labels else "trash" if "TRASH" in labels else "all"
-    return f"https://mail.google.com/mail/u/{quote(account, safe='@.')}/#{folder}/{quote(thread_id, safe='')}"
+def _provider(account: str | None) -> providers.Provider:
+    return providers.get(account)
 
 
-def _row_out(r, by_id, account: str = "0") -> dict:
+def _row_out(r, by_id, link) -> dict:
     lbls = [x for x in r["labels"].split(",") if x]
     thread = r["thread_id"] or r["id"]
     return {
         "id": r["id"],
         "thread_id": thread,
-        "url": gmail_link(account, thread, lbls),
+        "url": link(thread, lbls),
         "date": datetime.fromtimestamp(r["date"]).strftime("%Y-%m-%d %H:%M"),
         "from": f'{r["from_name"]} <{r["from_addr"]}>' if r["from_name"] else r["from_addr"],
         "subject": r["subject"],
@@ -84,8 +89,9 @@ def _row_out(r, by_id, account: str = "0") -> dict:
 
 # ---------------------------------------------------------------- plans
 
-def _create_plan(con, description: str, groups: list[dict], kind: str = "labels", meta: dict | None = None) -> str:
-    """Stores a plan without touching Gmail. Each group gives its own messages their own changes;
+def _create_plan(con, description: str, groups: list[dict], kind: str = "labels", meta: dict | None = None,
+                 account: str = "gmail") -> str:
+    """Stores a plan for one account without touching the mailbox. Each group gives its own messages their own changes;
     a message may appear in only one group, so a plan never asks for conflicting changes."""
     seen: set[str] = set()
     for g in groups:
@@ -99,7 +105,7 @@ def _create_plan(con, description: str, groups: list[dict], kind: str = "labels"
     con.execute(
         "INSERT INTO plans(id,created,account,description,ids,add_labels,remove_labels,kind,groups,meta) "
         "VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (plan_id, int(time.time()), gmail.ACCOUNT, clean(description, 200),
+        (plan_id, int(time.time()), providers.get(account).account, clean(description, 200),
          store.dumps(sorted(seen)), "[]", "[]", kind, store.dumps(groups), store.dumps(meta) if meta else None),
     )
     con.commit()
@@ -114,14 +120,14 @@ def _plan_groups(plan) -> list[dict]:
              "remove": store.loads(plan["remove_labels"])}]
 
 
-def _apply_label_groups(svc, con, groups: list[dict]) -> tuple[dict, int, int]:
+def _apply_label_groups(svc, con, groups: list[dict], prov: providers.Provider) -> tuple[dict, int, int]:
     """Applies label groups. Records only the changes that really happen, so undo is exact.
     Returns (changes, messages_changed, messages_already_in_target_state)."""
     changes: dict = {"add": {}, "remove": {}}
     touched_total = unchanged = 0
     for g in groups:
         add, rem = g["add"], g["remove"]
-        current = store.get_labels_of(con, gmail.ACCOUNT, g["ids"])
+        current = store.get_labels_of(con, prov.account, g["ids"])
         ids = [i for i in g["ids"] if i in current]  # drop messages that no longer exist
         touched: set[str] = set()
         for lbl in add:
@@ -133,9 +139,9 @@ def _apply_label_groups(svc, con, groups: list[dict]) -> tuple[dict, int, int]:
             changes["remove"].setdefault(lbl, []).extend(hit)
             touched.update(hit)
         if touched:
-            gmail.batch_modify(svc, sorted(touched), add, rem)
+            prov.modify(svc, sorted(touched), add, rem)
         for i in touched:
-            store.set_labels(con, gmail.ACCOUNT, i, (current[i] | set(add)) - set(rem))
+            store.set_labels(con, prov.account, i, (current[i] | set(add)) - set(rem))
         touched_total += len(touched)
         unchanged += len(ids) - len(touched)
     return changes, touched_total, unchanged
@@ -149,8 +155,9 @@ def gmail_sync() -> dict:
     removed_from_index cuenta solo los correos que de verdad salieron del índice. La descarga completa inicial NO se hace aquí,
     sino en la terminal con `uv run email-mcp sync gmail` (tarda horas por las cuotas de Google)."""
     con = store.connect()
-    if store.get_state(con, "gmail.full_done") != "1":
-        indexed = con.execute("SELECT COUNT(*) FROM messages WHERE account=?", (gmail.ACCOUNT,)).fetchone()[0]
+    prov = _provider("gmail")
+    if not prov.full_sync_done(con):
+        indexed = con.execute("SELECT COUNT(*) FROM messages WHERE account=?", (prov.account,)).fetchone()[0]
         return {
             "full_sync_done": False,
             "indexed_so_far": indexed,
@@ -158,71 +165,48 @@ def gmail_sync() -> dict:
                        "`uv run email-mcp sync gmail`; mientras tanto se puede consultar lo ya indexado.",
         }
     try:
-        res = gmail.sync(_svc(), con, max_fetch=500)
-    except gmail.SyncBusy as e:
-        indexed = con.execute("SELECT COUNT(*) FROM messages WHERE account=?", (gmail.ACCOUNT,)).fetchone()[0]
+        res = prov.sync(_client(prov), con, max_fetch=500)
+    except SyncBusy as e:
+        indexed = con.execute("SELECT COUNT(*) FROM messages WHERE account=?", (prov.account,)).fetchone()[0]
         return {
             "busy": True,
             "message": f"{e} No hace falta llamar de nuevo: el índice se va llenando solo.",
             "indexed_so_far": indexed,
             "note": "Mientras la sincronización no termine, las estadísticas cubren solo una parte del buzón.",
         }
-    if store.get_state(con, "rules.auto_preview") == "1":
-        res["rules_preview"] = run_rules(since="last_sync", sample=1)
+    if store.get_state(con, providers.account_key(prov.account, "rules.auto_preview")) == "1":
+        res["rules_preview"] = run_rules(since="last_sync", sample=1, account=prov.account)
     return res
 
 
-# Where each indexed message counts in index_status: first matching folder wins, so the parts add up.
-_FOLDER_SQL = """CASE
-    WHEN instr(labels, ',SPAM,')>0 THEN 'spam'
-    WHEN instr(labels, ',TRASH,')>0 THEN 'trash'
-    WHEN instr(labels, ',DRAFT,')>0 THEN 'drafts'
-    WHEN instr(labels, ',SENT,')>0 THEN 'sent'
-    WHEN instr(labels, ',INBOX,')>0 THEN 'inbox'
-    ELSE 'archived' END"""
+_FOLDER_SQL = providers.FOLDER_SQL
 
 
-def index_status() -> dict:
+def index_status(account: AccountArg | None = None) -> dict:
     """Resumen del índice local: total y desglose por carpeta (inbox, archived, sent, drafts, trash, spam),
     no leídos, última sincronización. Spam y Papelera están indexados pero las búsquedas los excluyen
-    salvo que se pidan con in_spam / in_trash."""
+    salvo que se pidan con in_spam / in_trash. Sin account: todas las cuentas configuradas."""
     con = store.connect()
-    a = gmail.ACCOUNT
-    one = lambda q: con.execute(q, (a,)).fetchone()[0]
-    last = store.get_state(con, "gmail.last_sync")
-    folders = {k: 0 for k in ("inbox", "archived", "sent", "drafts", "trash", "spam")}
-    for folder, n in con.execute(f"SELECT {_FOLDER_SQL} f, COUNT(*) FROM messages WHERE account=? GROUP BY f", (a,)):
-        folders[folder] = n
-    return {
-        "gmail": {
-            "indexed": sum(folders.values()),
-            "by_folder": folders,
-            "in_inbox": one("SELECT COUNT(*) FROM messages WHERE account=? AND instr(labels, ',INBOX,')>0"),
-            "unread": one("SELECT COUNT(*) FROM messages WHERE account=? AND instr(labels, ',UNREAD,')>0 "
-                          "AND instr(labels, ',SPAM,')=0 AND instr(labels, ',TRASH,')=0"),
-            "distinct_domains": one("SELECT COUNT(DISTINCT from_domain) FROM messages WHERE account=?"),
-            "full_sync_done": store.get_state(con, "gmail.full_done") == "1",
-            "spam_and_trash_indexed": store.get_state(con, "gmail.spam_trash_indexed") == "1",
-            "last_sync": datetime.fromtimestamp(int(last)).isoformat() if last else None,
-        }
-    }
+    wanted = [_provider(account)] if account else list(providers.PROVIDERS.values())
+    return {p.account: p.status(con) for p in wanted}
 
 
-def list_labels() -> dict:
+def list_labels(account: AccountArg = "gmail") -> dict:
     """Etiquetas de Gmail con cuántos mensajes indexados tiene cada una."""
     con = store.connect()
-    by_id, _ = _label_maps(con)
+    a = _provider(account).account
+    by_id, _ = _label_maps(con, a)
     counts: Counter = Counter()
     unread: Counter = Counter()
     inbox: Counter = Counter()
-    for (labels,) in con.execute("SELECT labels FROM messages WHERE account=?", (gmail.ACCOUNT,)):
+    for (labels,) in con.execute("SELECT labels FROM messages WHERE account=?", (a,)):
         ids = [x for x in labels.split(",") if x]
         counts.update(ids)
         if "UNREAD" in ids:
             unread.update(ids)
         if "INBOX" in ids:
             inbox.update(ids)
-    types = {r["id"]: r["type"] for r in con.execute("SELECT id,type FROM labels WHERE account=?", (gmail.ACCOUNT,))}
+    types = {r["id"]: r["type"] for r in con.execute("SELECT id,type FROM labels WHERE account=?", (a,))}
     return {
         "note": UNTRUSTED,
         "counts_from": "local index (includes Spam and Trash once they are indexed)",
@@ -234,12 +218,13 @@ def list_labels() -> dict:
     }
 
 
-def create_labels(names: list[str]) -> dict:
+def create_labels(names: list[str], account: AccountArg = "gmail") -> dict:
     """Crea etiquetas en Gmail (usa '/' para anidar, p.ej. 'Finanzas/Bancos'). Omite las que ya existen."""
     con = store.connect()
-    svc = _svc()
-    gmail.sync_labels(svc, con)
-    _, by_name = _label_maps(con)
+    prov = _provider(account)
+    svc = _client(prov)
+    prov.sync_labels(svc, con)
+    _, by_name = _label_maps(con, prov.account)
     created, existing = [], []
     for raw in names:
         n = clean(raw, 100)
@@ -248,24 +233,26 @@ def create_labels(names: list[str]) -> dict:
         if n.lower() in by_name:
             existing.append(n)
             continue
-        gmail.create_label(svc, n)
+        prov.create_label(svc, n)
         created.append(n)
-    gmail.sync_labels(svc, con)
+    prov.sync_labels(svc, con)
     return {"created": created, "already_existed": existing}
 
 
-def search(filters: Filters | None = None, include_sent: bool = False, limit: int = 50, offset: int = 0) -> dict:
+def search(filters: Filters | None = None, include_sent: bool = False, limit: int = 50, offset: int = 0,
+           account: AccountArg = "gmail") -> dict:
     """Busca mensajes en el índice local (y en Gmail si usas filters.gmail_query). Devuelve solo metadatos."""
     con = store.connect()
-    where, params = _where(con, filters, include_sent)
+    prov = _provider(account)
+    where, params = _where(con, filters, include_sent, account=prov.account)
     total = con.execute(f"SELECT COUNT(*) FROM messages m WHERE {where}", params).fetchone()[0]
     rows = con.execute(
         f"SELECT * FROM messages m WHERE {where} ORDER BY m.date DESC LIMIT ? OFFSET ?",
         [*params, max(1, min(limit, 200)), max(0, offset)],
     ).fetchall()
-    by_id, _ = _label_maps(con)
-    acct = _gmail_account(con)
-    return {"note": UNTRUSTED, "total": total, "results": [_row_out(r, by_id, acct) for r in rows]}
+    by_id, _ = _label_maps(con, prov.account)
+    link = prov.linker(con)
+    return {"note": UNTRUSTED, "total": total, "results": [_row_out(r, by_id, link) for r in rows]}
 
 
 def sender_stats(
@@ -275,6 +262,7 @@ def sender_stats(
     order_by: str = "count",
     limit: int = 50,
     offset: int = 0,
+    account: AccountArg = "gmail",
 ) -> dict:
     """Agrupa los mensajes por remitente ('sender') o dominio ('domain') con señales para clasificar:
     cantidad, no leídos, en bandeja, % newsletter, % envío masivo, autenticación fallida, categoría de Gmail,
@@ -284,7 +272,8 @@ def sender_stats(
         raise ValueError("group_by debe ser 'domain' o 'sender'")
     order = {"count": "n DESC", "recent": "last DESC", "unread": "unread DESC"}.get(order_by, "n DESC")
     con = store.connect()
-    where, params = _where(con, filters)
+    a = _provider(account).account
+    where, params = _where(con, filters, account=a)
     rows = con.execute(
         f"""SELECT {key} AS k, COUNT(*) n,
                SUM(instr(m.labels, ',UNREAD,')>0) unread,
@@ -303,7 +292,7 @@ def sender_stats(
     sent_addr: Counter = Counter()
     sent_dom: Counter = Counter()
     for (to,) in con.execute(
-        "SELECT to_addrs FROM messages WHERE account=? AND instr(labels, ',SENT,')>0", (gmail.ACCOUNT,)
+        "SELECT to_addrs FROM messages WHERE account=? AND instr(labels, ',SENT,')>0", (a,)
     ):
         for a in filter(None, to.split(",")):
             sent_addr[a] += 1
@@ -344,13 +333,16 @@ def preview_action(
     archive: bool = False,
     mark_read: bool = False,
     description: str = "",
+    account: AccountArg = "gmail",
 ) -> dict:
     """Crea un PLAN (no cambia nada en Gmail). Muestra cuántos mensajes afecta, desglose por dominio y ejemplos.
     archive=true quita INBOX (equivale a mover a la carpeta/etiqueta). mark_read=true quita UNREAD.
     Muéstralo al usuario y llama apply_action(plan_id) solo con su confirmación. Válido 24 h."""
     con = store.connect()
-    add = [_resolve_label(con, x) for x in (add_labels or [])]
-    rem = [_resolve_label(con, x) for x in (remove_labels or [])]
+    prov = _provider(account)
+    a = prov.account
+    add = [_resolve_label(con, x, a) for x in (add_labels or [])]
+    rem = [_resolve_label(con, x, a) for x in (remove_labels or [])]
     if archive:
         rem.append("INBOX")
     if mark_read:
@@ -360,22 +352,22 @@ def preview_action(
         raise ValueError("El plan no hace nada: indica add_labels, remove_labels, archive o mark_read.")
     if set(add) & set(rem):
         raise ValueError("La misma etiqueta no puede añadirse y quitarse a la vez.")
-    bad = {x for x in add + rem if x.isupper() and x not in gmail.ALLOWED_SYSTEM_LABELS}
+    bad = {x for x in add + rem if x.isupper() and x not in prov.allowed_system_labels}
     if bad:
         raise ValueError(f"No se permite modificar etiquetas de sistema {sorted(bad)} (papelera/spam/enviados están bloqueados).")
 
-    where, params = _where(con, filters)
+    where, params = _where(con, filters, account=a)
     ids = [r[0] for r in con.execute(f"SELECT m.id FROM messages m WHERE {where}", params)]
     if not ids:
         return {"count": 0, "message": "Ningún mensaje coincide con los filtros."}
-    by_id, _ = _label_maps(con)
+    by_id, _ = _label_maps(con, a)
     doms = con.execute(
         f"SELECT m.from_domain d, COUNT(*) n FROM messages m WHERE {where} GROUP BY d ORDER BY n DESC LIMIT 15",
         params,
     ).fetchall()
     sample = con.execute(f"SELECT * FROM messages m WHERE {where} ORDER BY m.date DESC LIMIT 10", params).fetchall()
 
-    plan_id = _create_plan(con, description, [{"ids": ids, "add": add, "remove": rem}])
+    plan_id = _create_plan(con, description, [{"ids": ids, "add": add, "remove": rem}], account=a)
     return {
         "note": UNTRUSTED,
         "plan_id": plan_id,
@@ -383,7 +375,7 @@ def preview_action(
         "will_add": [by_id.get(x, x) for x in add],
         "will_remove": [by_id.get(x, x) for x in rem],
         "top_domains": [{"domain": d["d"], "count": d["n"]} for d in doms],
-        "sample": [_row_out(r, by_id, _gmail_account(con)) for r in sample],
+        "sample": [_row_out(r, by_id, prov.linker(con)) for r in sample],
     }
 
 
@@ -397,32 +389,34 @@ def apply_action(plan_id: str) -> dict:
         raise ValueError("Ese plan ya se aplicó.")
     if time.time() - plan["created"] > PLAN_TTL:
         raise ValueError("El plan expiró (24 h). Crea uno nuevo con preview_action.")
-    svc = _svc()
-    if plan["kind"] == "labels" and store.get_state(con, "gmail.full_done") == "1":
+    prov = _provider(plan["account"])
+    svc = _client(prov)
+    if plan["kind"] == "labels" and prov.full_sync_done(con):
         try:
-            gmail.sync(svc, con)  # incremental: refrescar etiquetas antes de calcular cambios reales
+            prov.sync(svc, con, max_fetch=2000)  # incremental: refrescar etiquetas antes de calcular cambios reales
         except Exception:
             pass
     if plan["kind"] == "gmail_filter":
-        return _apply_filter_plan(svc, con, plan)
+        return _apply_filter_plan(svc, con, plan, prov)
     if plan["kind"] == "label_rename":
-        return _apply_rename_plan(svc, con, plan)
+        return _apply_rename_plan(svc, con, plan, prov)
     if plan["kind"] != "labels":
         raise ValueError(f"Unknown plan kind '{plan['kind']}'.")
-    changes, touched, unchanged = _apply_label_groups(svc, con, _plan_groups(plan))
+    changes, touched, unchanged = _apply_label_groups(svc, con, _plan_groups(plan), prov)
     meta = store.loads(plan["meta"]) if plan["meta"] else {}
     if meta.get("rule_label_renames"):
         # merge_labels: rules that used the old label now use the new one (reverted by undo).
         mapping = meta["rule_label_renames"]
-        changes["rules"] = {"mapping": mapping, "changed": rules.rename_label_refs(con, mapping)}
+        changes["rules"] = {"mapping": mapping, "changed": rules.rename_label_refs(con, mapping, account=prov.account)}
     if "rules_cursor" in meta:
         # Messages indexed up to the preview are now handled; run_rules(since='last_sync') starts after them.
-        prev = int(store.get_state(con, "rules.cursor", 0))
-        store.set_state(con, "rules.cursor", max(prev, meta["rules_cursor"]))
+        key = providers.account_key(prov.account, "rules.cursor")
+        prev = int(store.get_state(con, key, 0))
+        store.set_state(con, key, max(prev, meta["rules_cursor"]))
     con.execute("UPDATE plans SET applied=1 WHERE id=?", (plan_id,))
     cur = con.execute(
         "INSERT INTO actions(plan_id,ts,account,description,changes) VALUES(?,?,?,?,?)",
-        (plan_id, int(time.time()), gmail.ACCOUNT, plan["description"], store.dumps(changes)),
+        (plan_id, int(time.time()), prov.account, plan["description"], store.dumps(changes)),
     )
     con.commit()
     out = {"action_id": cur.lastrowid, "messages_changed": touched, "already_in_target_state": unchanged}
@@ -431,12 +425,18 @@ def apply_action(plan_id: str) -> dict:
     return out
 
 
-def list_actions(limit: int = 20) -> dict:
-    """Historial de acciones aplicadas (para revisar o deshacer)."""
+def list_actions(limit: int = 20, account: AccountArg | None = None) -> dict:
+    """Historial de acciones aplicadas (para revisar o deshacer). account: solo las de esa cuenta."""
     con = store.connect()
-    by_id, _ = _label_maps(con)
+    maps: dict = {}
+    sql, params = "SELECT * FROM actions", []
+    if account:
+        sql += " WHERE account=?"
+        params.append(_provider(account).account)
     out = []
-    for r in con.execute("SELECT * FROM actions ORDER BY id DESC LIMIT ?", (max(1, min(limit, 200)),)):
+    for r in con.execute(sql + " ORDER BY id DESC LIMIT ?", (*params, max(1, min(limit, 200)))):
+        a = r["account"] or "gmail"
+        by_id = maps[a] if a in maps else maps.setdefault(a, _label_maps(con, a)[0])
         ch = store.loads(r["changes"])
         if ch.get("kind") in ("gmail_filter", "label_rename"):
             item = {"action_id": r["id"], "date": datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M"),
@@ -466,29 +466,31 @@ def undo_action(action_id: int) -> dict:
         raise ValueError("Acción no encontrada.")
     if r["undone"]:
         raise ValueError("Esa acción ya se deshizo.")
-    svc = _svc()
+    prov = _provider(r["account"])
+    svc = _client(prov)
+    a = prov.account
     ch = store.loads(r["changes"])
     if ch.get("kind") == "gmail_filter":
-        return _undo_filter(svc, con, action_id, ch)
+        return _undo_filter(svc, con, action_id, ch, prov)
     if ch.get("kind") == "label_rename":
-        return _undo_rename(svc, con, action_id, ch)
+        return _undo_rename(svc, con, action_id, ch, prov)
     n = 0
     for lbl, ids in ch["add"].items():
         if ids:
-            gmail.batch_modify(svc, ids, [], [lbl])
-            for i, cur in store.get_labels_of(con, gmail.ACCOUNT, ids).items():
-                store.set_labels(con, gmail.ACCOUNT, i, cur - {lbl})
+            prov.modify(svc, ids, [], [lbl])
+            for i, cur in store.get_labels_of(con, a, ids).items():
+                store.set_labels(con, a, i, cur - {lbl})
             n += len(ids)
     for lbl, ids in ch["remove"].items():
         if ids:
-            gmail.batch_modify(svc, ids, [lbl], [])
-            for i, cur in store.get_labels_of(con, gmail.ACCOUNT, ids).items():
-                store.set_labels(con, gmail.ACCOUNT, i, cur | {lbl})
+            prov.modify(svc, ids, [lbl], [])
+            for i, cur in store.get_labels_of(con, a, ids).items():
+                store.set_labels(con, a, i, cur | {lbl})
             n += len(ids)
     reverted_rules = []
     if ch.get("rules", {}).get("changed"):
         back = {new: old for old, new in ch["rules"]["mapping"].items()}
-        reverted_rules = rules.rename_label_refs(con, back)
+        reverted_rules = rules.rename_label_refs(con, back, account=a)
     con.execute("UPDATE actions SET undone=1 WHERE id=?", (action_id,))
     con.commit()
     out = {"undone": True, "label_changes_reverted": n}
@@ -508,35 +510,49 @@ def save_rule(rule: rules.Rule) -> dict:
     con = store.connect()
     saved = rules.save(con, rule)
     out = {"rule_id": saved.id, "name": saved.name, "saved": True}
-    missing = rules.missing_labels(con, saved)
+    missing = _missing_labels_text(con, [saved], sort=False)
     if missing:
-        out["warning"] = f"Labels {missing} do not exist yet; the rule is skipped until you create them with create_labels."
+        out["warning"] = f"{missing}; the rule is skipped until you create them with create_labels."
     return out
 
 
-def list_rules() -> dict:
-    """Saved rules in the order they run, plus the auto-preview setting."""
+def _missing_labels_text(con, rule_list, sort: bool = True) -> str:
+    """'Labels [...] do not exist yet' per account the rules run on ('' if none is missing)."""
+    parts = []
+    for a in providers.PROVIDERS:
+        found = [m for r in rule_list if rules.applies_to(r, a) for m in rules.missing_labels(con, r, a)]
+        if found:
+            found = sorted(set(found)) if sort else list(dict.fromkeys(found))
+            parts.append(f"Labels {found} do not exist yet" + ("" if a == gmail.ACCOUNT else f" in {a}"))
+    return "; ".join(parts)
+
+
+def list_rules(account: AccountArg = "gmail") -> dict:
+    """Saved rules in the order they run (shared by all accounts; `accounts` limits a rule), plus the
+    auto-preview setting and last applied run of `account`."""
     con = store.connect()
-    cursor = store.get_state(con, "rules.cursor")
+    a = _provider(account).account
+    cursor = store.get_state(con, providers.account_key(a, "rules.cursor"))
     return {
-        "auto_preview_after_sync": store.get_state(con, "rules.auto_preview") == "1",
+        "auto_preview_after_sync": store.get_state(con, providers.account_key(a, "rules.auto_preview")) == "1",
         "last_applied_run": datetime.fromtimestamp(int(cursor)).isoformat() if cursor else None,
         "rules": [r.model_dump(exclude_none=True) for r in rules.load(con)],
     }
 
 
-def describe_rules(with_counts: bool = False) -> dict:
+def describe_rules(with_counts: bool = False, account: AccountArg = "gmail") -> dict:
     """Saved rules in plain language, in the order they run. with_counts=true also says how many
     indexed messages each rule matches and would change right now (a dry run over the whole index)."""
     con = store.connect()
+    a = _provider(account).account
     all_rules = rules.load(con)
     counts = {}
     if with_counts and all_rules:
-        counts = {r["rule_id"]: r for r in rules.run(con, since="all", sample=0)["report"]}
+        counts = {r["rule_id"]: r for r in rules.run(con, since="all", sample=0, account=a)["report"]}
     out = []
     for i, r in enumerate(all_rules, 1):
         item = {"order": i, "name": r.name, "rule_id": r.id, "priority": r.priority,
-                "description": rules.describe(con, r)}
+                "description": rules.describe(con, r, a)}
         if r.id in counts:
             item["matches_now"] = counts[r.id]["matched"]
             item["would_change_now"] = counts[r.id]["will_change"]
@@ -545,7 +561,7 @@ def describe_rules(with_counts: bool = False) -> dict:
         "rules": out,
         "how_it_works": "Rules run top to bottom; a message taken by a rule that stops processing is not seen by "
                         "the rules below it. Running rules is always a preview; nothing changes until a plan is applied.",
-        "auto_preview_after_sync": store.get_state(con, "rules.auto_preview") == "1",
+        "auto_preview_after_sync": store.get_state(con, providers.account_key(a, "rules.auto_preview")) == "1",
     }
 
 
@@ -557,20 +573,22 @@ def delete_rule(rule_id: str) -> dict:
     return {"deleted": gone.name, "restore_with_save_rule": gone.model_dump(exclude={"id"}, exclude_none=True)}
 
 
-def run_rules(since: str = "last_sync", rule_ids: list[str] | None = None, sample: int = 3) -> dict:
+def run_rules(since: str = "last_sync", rule_ids: list[str] | None = None, sample: int = 3,
+              account: AccountArg = "gmail") -> dict:
     """Dry run of the saved rules: shows what each rule would change and returns a plan_id. Nothing in
     Gmail changes; apply_action(plan_id) applies it, ONLY after the user confirms. since: 'last_sync'
     (messages indexed after the last applied run), 'all', or a date YYYY-MM-DD."""
     con = store.connect()
-    res = rules.run(con, since=since, rule_ids=rule_ids, sample=max(0, min(sample, 10)))
-    by_id, _ = _label_maps(con)
+    a = _provider(account).account
+    res = rules.run(con, since=since, rule_ids=rule_ids, sample=max(0, min(sample, 10)), account=a)
+    by_id, _ = _label_maps(con, a)
     total = sum(len(g["ids"]) for g in res["groups"])
     out: dict = {"note": UNTRUSTED, "since": since, "messages_to_change": total}
     if res["note"]:
         out["warning"] = res["note"]
     if total:
         out["plan_id"] = _create_plan(con, f"run_rules since={since}", res["groups"],
-                                      meta={"rules_cursor": int(time.time())})
+                                      meta={"rules_cursor": int(time.time())}, account=a)
         out["changes"] = [
             {"count": len(g["ids"]), "add": [by_id.get(x, x) for x in g["add"]],
              "remove": [by_id.get(x, x) for x in g["remove"]]}
@@ -593,26 +611,27 @@ def import_rules(rules_json: list[rules.Rule], replace_existing: bool = False) -
     Changes nothing in Gmail."""
     con = store.connect()
     out = rules.import_(con, rules_json, replace_existing)
-    missing = sorted({m for r in rules_json for m in rules.missing_labels(con, r)})
+    missing = _missing_labels_text(con, rules_json)
     if missing:
-        out["warning"] = f"Labels {missing} do not exist yet; those rules are skipped until you create them with create_labels."
+        out["warning"] = f"{missing}; those rules are skipped until you create them with create_labels."
     return out
 
 
-def set_rules_auto_preview(enabled: bool) -> dict:
+def set_rules_auto_preview(enabled: bool, account: AccountArg = "gmail") -> dict:
     """When enabled, gmail_sync also returns run_rules(since='last_sync') as a preview (never applied)."""
     con = store.connect()
-    store.set_state(con, "rules.auto_preview", "1" if enabled else None)
+    a = _provider(account).account
+    store.set_state(con, providers.account_key(a, "rules.auto_preview"), "1" if enabled else None)
     return {"auto_preview_after_sync": enabled}
 
 
 # ---------------------------------------------------------------- label management
 
-def _user_label(con, name_or_id: str) -> tuple[str, str]:
-    lid = _resolve_label(con, name_or_id)
-    if not lid.startswith("Label_"):
-        raise ValueError(f"'{clean(name_or_id, 60)}' is a Gmail system label and cannot be renamed or merged.")
-    return lid, _label_maps(con)[0][lid]
+def _user_label(con, name_or_id: str, prov: providers.Provider) -> tuple[str, str]:
+    lid = _resolve_label(con, name_or_id, prov.account)
+    if not prov.is_user_label(lid):
+        raise ValueError(f"'{clean(name_or_id, 60)}' is a {prov.display} system label and cannot be renamed or merged.")
+    return lid, _label_maps(con, prov.account)[0][lid]
 
 
 def _clean_label_name(name: str) -> str:
@@ -622,22 +641,23 @@ def _clean_label_name(name: str) -> str:
     return n
 
 
-def _label_count(con, lid: str) -> int:
+def _label_count(con, lid: str, account: str) -> int:
     return con.execute("SELECT COUNT(*) FROM messages WHERE account=? AND instr(labels, ?)>0",
-                       (gmail.ACCOUNT, f",{lid},")).fetchone()[0]
+                       (account, f",{lid},")).fetchone()[0]
 
 
-def rename_label(label: str, new_name: str, include_sublabels: bool = True) -> dict:
+def rename_label(label: str, new_name: str, include_sublabels: bool = True, account: AccountArg = "gmail") -> dict:
     """PREVIEW of renaming a label (by name or id). With include_sublabels, 'Jobs' -> 'Work' also turns
     'Jobs/Alerts' into 'Work/Alerts', like Gmail's own rename. Saved rules that use these names are
     updated too. Returns a plan_id: apply_action applies it after the user confirms; undo_action renames back.
     Messages keep their labels (the label itself changes name)."""
     con = store.connect()
-    lid, old = _user_label(con, label)
+    prov = _provider(account)
+    lid, old = _user_label(con, label, prov)
     new = _clean_label_name(new_name)
     if new.lower() == old.lower() and new == old:
         raise ValueError("The new name is the same as the current one.")
-    by_id, by_name = _label_maps(con)
+    by_id, by_name = _label_maps(con, prov.account)
     renames = [{"id": lid, "from": old, "to": new}]
     if include_sublabels:
         prefix = old.lower() + "/"
@@ -649,21 +669,22 @@ def rename_label(label: str, new_name: str, include_sublabels: bool = True) -> d
         if other and other not in moving:
             raise ValueError(f"Label '{r['to']}' already exists. To combine two labels use merge_labels.")
     mapping = {r["from"]: r["to"] for r in renames}
-    affected = rules.rename_label_refs(con, mapping, dry_run=True)
+    affected = rules.rename_label_refs(con, mapping, dry_run=True, account=prov.account)
     plan_id = _create_plan(con, f"Rename label '{old}' to '{new}'", [], kind="label_rename",
-                           meta={"renames": renames})
+                           meta={"renames": renames}, account=prov.account)
     return {
         "plan_id": plan_id,
-        "renames": [{"from": r["from"], "to": r["to"], "messages": _label_count(con, r["id"])} for r in renames],
+        "renames": [{"from": r["from"], "to": r["to"], "messages": _label_count(con, r["id"], prov.account)}
+                    for r in renames],
         "rules_updated": affected,
         "note": "Gmail filters refer to labels by id, so they keep working.",
     }
 
 
-def _apply_rename_plan(svc, con, plan) -> dict:
+def _apply_rename_plan(svc, con, plan, prov: providers.Provider) -> dict:
     renames = store.loads(plan["meta"])["renames"]
-    gmail.sync_labels(svc, con)
-    by_id, by_name = _label_maps(con)
+    prov.sync_labels(svc, con)
+    by_id, by_name = _label_maps(con, prov.account)
     moving = {r["id"] for r in renames}
     for r in renames:
         if by_id.get(r["id"]) != r["from"]:
@@ -671,76 +692,78 @@ def _apply_rename_plan(svc, con, plan) -> dict:
         other = by_name.get(r["to"].lower())
         if other and other not in moving:
             raise ValueError(f"Label '{r['to']}' exists now; create a new preview.")
-    _rename_all(svc, con, [(r["id"], r["to"], r["from"]) for r in renames])
+    _rename_all(svc, con, [(r["id"], r["to"], r["from"]) for r in renames], prov)
     mapping = {r["from"]: r["to"] for r in renames}
-    changed_rules = rules.rename_label_refs(con, mapping)
+    changed_rules = rules.rename_label_refs(con, mapping, account=prov.account)
     con.execute("UPDATE plans SET applied=1 WHERE id=?", (plan["id"],))
     changes = {"kind": "label_rename", "renames": renames, "rules": {"mapping": mapping, "changed": changed_rules}}
     cur = con.execute(
         "INSERT INTO actions(plan_id,ts,account,description,changes) VALUES(?,?,?,?,?)",
-        (plan["id"], int(time.time()), gmail.ACCOUNT, plan["description"], store.dumps(changes)),
+        (plan["id"], int(time.time()), prov.account, plan["description"], store.dumps(changes)),
     )
     con.commit()
     return {"action_id": cur.lastrowid, "renamed": mapping, "rules_updated": changed_rules}
 
 
-def _rename_all(svc, con, steps: list[tuple[str, str, str]]) -> None:
+def _rename_all(svc, con, steps: list[tuple[str, str, str]], prov: providers.Provider) -> None:
     """Renames (id, new, old) one by one; if one fails, the ones already done are put back."""
     done = []
     try:
         for lid, new, old in steps:
-            gmail.rename_label(svc, lid, new)
+            prov.rename_label(svc, lid, new)
             done.append((lid, old))
     except Exception:
         for lid, old in reversed(done):
             try:
-                gmail.rename_label(svc, lid, old)
+                prov.rename_label(svc, lid, old)
             except Exception:
                 pass
         raise
     finally:
-        gmail.sync_labels(svc, con)
+        prov.sync_labels(svc, con)
 
 
-def _undo_rename(svc, con, action_id: int, ch: dict) -> dict:
-    gmail.sync_labels(svc, con)
-    by_id, by_name = _label_maps(con)
+def _undo_rename(svc, con, action_id: int, ch: dict, prov: providers.Provider) -> dict:
+    prov.sync_labels(svc, con)
+    by_id, by_name = _label_maps(con, prov.account)
     for r in ch["renames"]:
         if by_id.get(r["id"]) != r["to"]:
             raise ValueError(f"Label '{r['to']}' was changed after the rename; undo it by hand with rename_label.")
         other = by_name.get(r["from"].lower())
         if other and other != r["id"] and other not in {x["id"] for x in ch["renames"]}:
             raise ValueError(f"A label named '{r['from']}' exists again; rename or merge it first.")
-    _rename_all(svc, con, [(r["id"], r["from"], r["to"]) for r in ch["renames"]])
+    _rename_all(svc, con, [(r["id"], r["from"], r["to"]) for r in ch["renames"]], prov)
     back = {new: old for old, new in ch["rules"]["mapping"].items()}
-    reverted = rules.rename_label_refs(con, back)
+    reverted = rules.rename_label_refs(con, back, account=prov.account)
     con.execute("UPDATE actions SET undone=1 WHERE id=?", (action_id,))
     con.commit()
     return {"undone": True, "renamed_back": {r["to"]: r["from"] for r in ch["renames"]}, "rules_reverted": reverted}
 
 
-def merge_labels(source: str, target: str) -> dict:
+def merge_labels(source: str, target: str, account: AccountArg = "gmail") -> dict:
     """PREVIEW of moving every message from one label to another (both by name or id): adds `target`
     and removes `source`. Saved rules that use `source` switch to `target`. The source label stays,
     empty (this server never deletes labels). Returns a plan_id for apply_action; undo_action reverts it."""
     con = store.connect()
-    sid, sname = _user_label(con, source)
-    tid, tname = _user_label(con, target)
+    prov = _provider(account)
+    a = prov.account
+    sid, sname = _user_label(con, source, prov)
+    tid, tname = _user_label(con, target, prov)
     if sid == tid:
         raise ValueError("Source and target are the same label.")
     ids = [r[0] for r in con.execute("SELECT id FROM messages WHERE account=? AND instr(labels, ?)>0",
-                                     (gmail.ACCOUNT, f",{sid},"))]
-    affected = rules.rename_label_refs(con, {sname: tname}, dry_run=True)
+                                     (a, f",{sid},"))]
+    affected = rules.rename_label_refs(con, {sname: tname}, dry_run=True, account=a)
     if not ids and not affected:
         return {"count": 0, "message": f"No indexed message has '{sname}' and no rule uses it: nothing to merge."}
-    by_id, _ = _label_maps(con)
+    by_id, _ = _label_maps(con, a)
     sub = sorted(n for n in by_id.values() if n.lower().startswith(sname.lower() + "/"))
     groups = [{"ids": ids, "add": [tid], "remove": [sid]}] if ids else []
     plan_id = _create_plan(con, f"Merge label '{sname}' into '{tname}'", groups,
-                           meta={"rule_label_renames": {sname: tname}})
+                           meta={"rule_label_renames": {sname: tname}}, account=a)
     sample = con.execute(
         f"SELECT * FROM messages m WHERE m.account=? AND instr(m.labels, ?)>0 ORDER BY m.date DESC LIMIT 5",
-        (gmail.ACCOUNT, f",{sid},"),
+        (a, f",{sid},"),
     ).fetchall()
     out = {
         "note": UNTRUSTED,
@@ -749,7 +772,7 @@ def merge_labels(source: str, target: str) -> dict:
         "from": sname,
         "to": tname,
         "rules_updated": affected,
-        "sample": [_row_out(r, by_id, _gmail_account(con)) for r in sample],
+        "sample": [_row_out(r, by_id, prov.linker(con)) for r in sample],
         "after": f"'{sname}' stays in Gmail, empty; you can remove it there if you want.",
     }
     if sub:
@@ -760,7 +783,7 @@ def merge_labels(source: str, target: str) -> dict:
 # ---------------------------------------------------------------- digest
 
 def digest(since: str = "last_check", labels: list[str] | None = None, per_label: int = 10,
-           advance: bool = True, sync: bool = False) -> dict:
+           advance: bool = True, sync: bool = False, account: AccountArg = "gmail") -> dict:
     """Compact digest of NEW mail in the labels that matter (default: Jobs/Recruiters, Security, Finance,
     Review), so job offers and security alerts are not missed. Made for a scheduled task. Read-only for
     Gmail. since='last_check': messages not shown in a previous digest (a message labelled late still
@@ -768,14 +791,15 @@ def digest(since: str = "last_check", labels: list[str] | None = None, per_label
     marking anything as seen. sync=true pulls recent mail from Gmail first.
     Each line: ● if unread, date, sender, subject, Gmail link."""
     con = store.connect()
+    prov = _provider(account)
     out: dict = {"note": UNTRUSTED}
-    if sync and store.get_state(con, "gmail.full_done") == "1":
+    if sync and prov.full_sync_done(con):
         try:
-            gmail.sync(_svc(), con, max_fetch=500)
-        except gmail.SyncBusy:
+            prov.sync(_client(prov), con, max_fetch=500)
+        except SyncBusy:
             out["sync"] = "another sync is running; the index is at most 15 minutes old"
-    out.update(digest_mod.build(con, since, labels or digest_mod.DEFAULT_LABELS, max(1, min(per_label, 50)),
-                                advance, _gmail_account(con), gmail_link))
+    out.update(digest_mod.build(con, prov, since, labels or digest_mod.DEFAULT_LABELS, max(1, min(per_label, 50)),
+                                advance))
     return out
 
 
@@ -806,13 +830,15 @@ def create_gmail_filter(rule_id: str) -> dict:
     conv = next(c for c in gmail_filters.convert_all(con) if c.rule.id == rule.id)
     if not conv.ok:
         raise ValueError(f"Rule '{rule.name}' cannot become a Gmail filter: " + "; ".join(conv.blockers))
-    if not gmail.has_settings_scope():
+    prov = _provider("gmail")
+    if not prov.has_filter_scope():
         raise ValueError("The Gmail token lacks the gmail.settings.basic permission. Run "
                          "`safe-mail-mcp auth gmail` in a terminal and copy the new token to the server.")
     act = gmail_filters.action(con, rule)
     by_id, _ = _label_maps(con)
     plan_id = _create_plan(con, f"Gmail filter for rule '{rule.name}'", [], kind="gmail_filter",
-                           meta={"rule": rule.name, "criteria": {"query": conv.query}, "action": act})
+                           meta={"rule": rule.name, "criteria": {"query": conv.query}, "action": act},
+                           account=prov.account)
     return {
         "plan_id": plan_id,
         "rule": rule.name,
@@ -823,25 +849,25 @@ def create_gmail_filter(rule_id: str) -> dict:
     }
 
 
-def _apply_filter_plan(svc, con, plan) -> dict:
+def _apply_filter_plan(svc, con, plan, prov: providers.Provider) -> dict:
     meta = store.loads(plan["meta"])
-    for f in gmail.list_filters(svc):
+    for f in prov.list_filters(svc):
         if f.get("criteria") == meta["criteria"] and f.get("action") == meta["action"]:
             raise ValueError(f"An identical Gmail filter already exists (id {f['id']}); nothing was created.")
-    created = gmail.create_filter(svc, meta["criteria"], meta["action"])
+    created = prov.create_filter(svc, meta["criteria"], meta["action"])
     con.execute("UPDATE plans SET applied=1 WHERE id=?", (plan["id"],))
     changes = {"kind": "gmail_filter", "filter_id": created["id"], "rule": meta["rule"]}
     cur = con.execute(
         "INSERT INTO actions(plan_id,ts,account,description,changes) VALUES(?,?,?,?,?)",
-        (plan["id"], int(time.time()), gmail.ACCOUNT, plan["description"], store.dumps(changes)),
+        (plan["id"], int(time.time()), prov.account, plan["description"], store.dumps(changes)),
     )
     con.commit()
     return {"action_id": cur.lastrowid, "gmail_filter_id": created["id"], "note": FILTER_NOTE}
 
 
-def _undo_filter(svc, con, action_id: int, ch: dict) -> dict:
+def _undo_filter(svc, con, action_id: int, ch: dict, prov: providers.Provider) -> dict:
     try:
-        gmail.delete_filter(svc, ch["filter_id"])
+        prov.delete_filter(svc, ch["filter_id"])
         gone_already = False
     except HttpError as e:
         if e.resp.status != 404:
@@ -890,7 +916,7 @@ def _friendly_errors(fn):
             return fn(*args, **kwargs)
         except ToolError:
             raise
-        except (ValueError, gmail.AuthRequired, gmail.SyncBusy) as e:
+        except (ValueError, AuthRequired, SyncBusy) as e:
             raise ToolError(str(e)) from e
         except HttpError as e:
             raise ToolError(_http_error_text(e)) from e

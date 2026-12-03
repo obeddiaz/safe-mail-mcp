@@ -16,7 +16,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
-from . import gmail, query, store
+from . import providers, query, store
 from .sanitize import clean
 
 CODES_RE = query.CODES_RE
@@ -39,6 +39,23 @@ class Rule(BaseModel):
     mark_read: bool = False
     mark_important: bool = False
     stop_processing: bool = Field(True, description="Later rules skip messages this rule matched, so one message never gets conflicting labels")
+    accounts: list[str] | None = Field(None, description="Accounts the rule runs on (e.g. ['gmail']); omit for every account. Label names are looked up in each account")
+
+
+def applies_to(rule: Rule, account: str) -> bool:
+    return rule.accounts is None or account in {a.strip().lower() for a in rule.accounts}
+
+
+def unsupported_conditions(f: query.Filters, prov: providers.Provider) -> list[str]:
+    """Conditions of f (nested too) that this provider cannot evaluate, e.g. Gmail categories elsewhere."""
+    out = []
+    if f.category and not prov.categories:
+        out.append("category (Gmail inbox categories)")
+    if f.gmail_query and type(prov).remote_search_ids is providers.Provider.remote_search_ids:
+        out.append("gmail_query (Gmail search)")
+    for sub in (f.any_of or []) + ([f.exclude] if f.exclude else []):
+        out += [x for x in unsupported_conditions(sub, prov) if x not in out]
+    return out
 
 
 # ---------------------------------------------------------------- storage
@@ -123,6 +140,11 @@ def validate(rule: Rule) -> None:
         raise ValueError("The rule does nothing: give add_labels, remove_labels, archive, mark_read or mark_important.")
     if not rule.filters.model_dump(exclude_none=True):
         raise ValueError("The rule has no filters, so it would match every message.")
+    if rule.accounts is not None:
+        if not rule.accounts:
+            raise ValueError("accounts is empty, so the rule would never run; omit it for every account.")
+        for a in rule.accounts:
+            providers.get(a)
     _walk_filters(rule.filters)
 
 
@@ -136,8 +158,8 @@ def _walk_filters(f: query.Filters) -> None:
         _walk_filters(sub)
 
 
-def missing_labels(con, rule: Rule) -> list[str]:
-    by_id, by_name = query.label_maps(con)
+def missing_labels(con, rule: Rule, account: str = "gmail") -> list[str]:
+    by_id, by_name = query.label_maps(con, account)
     return [x for x in rule.add_labels + rule.remove_labels if x not in by_id and x.strip().lower() not in by_name]
 
 
@@ -156,12 +178,15 @@ def _rename_in_filters(f: query.Filters, mapping: dict[str, str]) -> query.Filte
     return f.model_copy(update=upd)
 
 
-def rename_label_refs(con, mapping: dict[str, str], dry_run: bool = False) -> list[str]:
+def rename_label_refs(con, mapping: dict[str, str], dry_run: bool = False, account: str = "gmail") -> list[str]:
     """Replaces label names in saved rules (actions and has_label/not_label conditions, nested too).
-    mapping: old name -> new name, case-insensitive on the old side. Returns the rules that change."""
+    mapping: old name -> new name, case-insensitive on the old side. Returns the rules that change.
+    Only rules that run on `account` change (rules shared by several accounts change too)."""
     low = {k.lower(): v for k, v in mapping.items()}
     changed = []
     for r in load(con):
+        if not applies_to(r, account):
+            continue
         new = r.model_copy(update={
             "add_labels": [low.get(x.lower(), x) for x in r.add_labels],
             "remove_labels": [low.get(x.lower(), x) for x in r.remove_labels],
@@ -239,7 +264,7 @@ def describe_filters(f: query.Filters) -> str:
     return text
 
 
-def describe(con, rule: Rule) -> str:
+def describe(con, rule: Rule, account: str = "gmail") -> str:
     actions = []
     if rule.add_labels:
         actions.append(f"label it {_quote(rule.add_labels)}")
@@ -258,9 +283,14 @@ def describe(con, rule: Rule) -> str:
         notes.append("never touches senders you have written to")
     if rule.archive:
         notes.append("never archives security notices or login codes")
-    missing = missing_labels(con, rule)
-    if missing:
-        notes.append(f"SKIPPED until these labels exist: {_quote(missing)}")
+    if rule.accounts is not None:
+        notes.append(f"only on {', '.join(rule.accounts)}")
+    if not applies_to(rule, account):
+        notes.append(f"does not run on {account}")
+    else:
+        missing = missing_labels(con, rule, account)
+        if missing:
+            notes.append(f"SKIPPED until these labels exist: {_quote(missing)}")
     if not rule.enabled:
         notes.append("DISABLED")
     if notes:
@@ -270,11 +300,11 @@ def describe(con, rule: Rule) -> str:
 
 # ---------------------------------------------------------------- evaluation
 
-def correspondents(con) -> set[str]:
-    """Exact addresses the user has written to (To/Cc of SENT mail)."""
+def correspondents(con, account: str = "gmail") -> set[str]:
+    """Exact addresses the user has written to (To/Cc of SENT mail) from this account."""
     out: set[str] = set()
     for (to,) in con.execute(
-        "SELECT to_addrs FROM messages WHERE account=? AND instr(labels, ',SENT,')>0", (gmail.ACCOUNT,)
+        "SELECT to_addrs FROM messages WHERE account=? AND instr(labels, ',SENT,')>0", (account,)
     ):
         out.update(a for a in to.split(",") if a)
     return out
@@ -285,11 +315,11 @@ def _is_named(name: str | None, names: tuple[str, ...]) -> bool:
     return any(n == x or n.startswith(x + "/") for x in names)
 
 
-def _since_sql(con, since: str) -> tuple[str, list, str | None]:
+def _since_sql(con, since: str, account: str = "gmail") -> tuple[str, list, str | None]:
     if since == "all":
         return "", [], None
     if since == "last_sync":
-        cursor = store.get_state(con, "rules.cursor")
+        cursor = store.get_state(con, providers.account_key(account, "rules.cursor"))
         if cursor is None:
             return "", [], "Rules have never been applied, so last_sync covers the whole index."
         return " AND m.indexed_at>?", [int(cursor)], None
@@ -300,27 +330,38 @@ def _since_sql(con, since: str) -> tuple[str, list, str | None]:
     return " AND m.date>=?", [day], None
 
 
-def run(con, since: str = "last_sync", rule_ids: list[str] | None = None, sample: int = 3) -> dict:
-    """Evaluates the enabled rules and returns {"groups", "report", ...}; changes nothing."""
-    by_id, _ = query.label_maps(con)
+def run(con, since: str = "last_sync", rule_ids: list[str] | None = None, sample: int = 3,
+        account: str = "gmail") -> dict:
+    """Evaluates the enabled rules on one account and returns {"groups", "report", ...}; changes nothing."""
+    prov = providers.get(account)
+    account = prov.account
+    by_id, _ = query.label_maps(con, account)
     rules = load(con, enabled_only=True)
     if rule_ids:
         wanted = {get(con, r).id for r in rule_ids}
         rules = [r for r in rules if r.id in wanted]
-    since_sql, since_params, note = _since_sql(con, since)
-    corr = correspondents(con)
+    since_sql, since_params, note = _since_sql(con, since, account)
+    corr = correspondents(con, account)
     sec_ids = {lid for lid, n in by_id.items() if n.lower() in SECURITY_LABELS}
 
     claimed: set[str] = set()
     per_msg: dict[str, dict] = {}
     report, skipped = [], []
     for rule in rules:
-        missing = missing_labels(con, rule)
+        if not applies_to(rule, account):
+            if rule_ids:
+                skipped.append({"rule": rule.name, "reason": f"the rule does not run on {account} (accounts={rule.accounts})"})
+            continue
+        unsupported = unsupported_conditions(rule.filters, prov)
+        if unsupported:
+            skipped.append({"rule": rule.name, "reason": f"{prov.display} cannot evaluate: {', '.join(unsupported)}"})
+            continue
+        missing = missing_labels(con, rule, account)
         if missing:
             skipped.append({"rule": rule.name, "reason": f"labels do not exist: {missing}; create them with create_labels"})
             continue
-        add = {query.resolve_label(con, x) for x in rule.add_labels}
-        rem = {query.resolve_label(con, x) for x in rule.remove_labels}
+        add = {query.resolve_label(con, x, account) for x in rule.add_labels}
+        rem = {query.resolve_label(con, x, account) for x in rule.remove_labels}
         if rule.archive:
             rem.add("INBOX")
         if rule.mark_read:
@@ -330,7 +371,7 @@ def run(con, since: str = "last_sync", rule_ids: list[str] | None = None, sample
         protect = any(_is_named(by_id.get(x), PROTECTED_TARGETS) for x in add)
         archives = "INBOX" in rem
 
-        w, p = query.where(con, rule.filters)
+        w, p = query.where(con, rule.filters, account=account)
         rows = con.execute(
             f"SELECT m.id, m.from_addr, m.subject, m.labels FROM messages m WHERE {w}{since_sql} ORDER BY m.date DESC",
             p + since_params,
@@ -372,7 +413,7 @@ def run(con, since: str = "last_sync", rule_ids: list[str] | None = None, sample
         ids = changed_by_rule.get(item["rule"], [])
         item["will_change"] = len(ids)
         if ids and sample:
-            item["sample"] = _samples(con, ids[:sample])
+            item["sample"] = _samples(con, ids[:sample], account)
     return {
         "groups": [{"ids": ids, "add": list(a), "remove": list(r)} for (a, r), ids in groups.items()],
         "report": report,
@@ -381,9 +422,9 @@ def run(con, since: str = "last_sync", rule_ids: list[str] | None = None, sample
     }
 
 
-def _samples(con, ids: list[str]) -> list[str]:
+def _samples(con, ids: list[str], account: str = "gmail") -> list[str]:
     q = f"SELECT date, from_addr, subject FROM messages WHERE account=? AND id IN ({','.join('?' * len(ids))}) ORDER BY date DESC"
     return [
         f"{datetime.fromtimestamp(r['date']):%Y-%m-%d} {r['from_addr']} | {clean(r['subject'], 70)}"
-        for r in con.execute(q, [gmail.ACCOUNT, *ids])
+        for r in con.execute(q, [account, *ids])
     ]

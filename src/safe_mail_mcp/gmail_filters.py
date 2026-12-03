@@ -214,6 +214,8 @@ def convert_all(con) -> list[Conversion]:
     """Converts every saved rule, in priority order, so each filter can defer to earlier rules."""
     done: list[Conversion] = []
     for rule in rules.load(con):
+        if not rules.applies_to(rule, "gmail"):
+            continue  # a rule limited to other accounts never becomes a Gmail filter
         c = Conversion(rule)
         c.core, c.blockers, notes = to_query(rule.filters)
         c.notes += list(dict.fromkeys(notes))
