@@ -4,10 +4,13 @@ Resultado: `https://mcp-obedcloud.duckdns.org/mcp`, usable desde claude.ai (web,
 que solo acepta tokens de tu Pocket ID (login con YubiKey).
 
 ```
-claude.ai ──HTTPS──▶ NPM ──▶ email-mcp:8000  (verifica el JWT de Pocket ID en cada petición) ──▶ Gmail API
-                             email-mcp-sync   (sincroniza cada 15 min)                       ──▶ Gmail API
-                                   └── ./data: google_credentials.json, google_token.json, index.sqlite3
+claude.ai ──HTTPS──▶ NPM ──▶ email-mcp:8000  (verifica el JWT de Pocket ID en cada petición) ──▶ Gmail API / Microsoft Graph
+                             email-mcp-sync   (sincroniza las dos cuentas cada 15 min)       ──▶ Gmail API / Microsoft Graph
+                                   └── ./data: google_credentials.json, google_token.json,
+                                               outlook_token_cache.json, index.sqlite3
 ```
+
+Outlook se agrega en el paso 11 (mismo servidor, sin cambios en NPM ni Pocket ID).
 
 Requisitos: parte 1 terminada (Pocket ID con YubiKey + cliente OIDC "Claude - Email MCP" con su
 Client ID / secret y el grupo `mcp-users`), y el nombre `mcp-obedcloud` creado en DuckDNS.
@@ -174,7 +177,50 @@ caduca). Google Cloud Console → **Google Auth Platform**:
 cd ~/email-mcp && git pull && cd deploy/pi/email-mcp && docker compose up -d --build
 ```
 
-Los cambios de la base de datos (tablas o columnas nuevas) se aplican solos al arrancar.
+Los cambios de la base de datos (tablas o columnas nuevas) se aplican solos al arrancar. Si una
+sincronización estaba a medias, sigue donde quedó (el avance se guarda página a página).
+
+## 11. Outlook (cuenta personal de Microsoft)
+
+El mismo servidor atiende las dos cuentas: un solo contenedor, el mismo `/mcp`, el mismo cliente de
+Pocket ID y el mismo conector de claude.ai. **No hay cambios en Nginx Proxy Manager ni en Pocket ID.**
+Las herramientas reciben `account="outlook"` (por defecto `"gmail"`).
+
+**1. App en Microsoft Entra** (una vez, en https://entra.microsoft.com → *App registrations* → *New
+registration*):
+- Supported account types: *Personal Microsoft accounts only*.
+- Sin Redirect URI. En *Authentication* → *Advanced settings* → **Allow public client flows: Yes**
+  (el inicio de sesión usa un código de dispositivo).
+- En *API permissions* (delegados, Microsoft Graph): `User.Read`, `Mail.ReadWrite`,
+  `MailboxSettings.ReadWrite` (este último es para las reglas de bandeja de entrada).
+- Copia el *Application (client) ID*. No es secreto.
+
+**2. Variables y archivos.** En `.env`: `OUTLOOK_CLIENT_ID=<client id>`. Después de iniciar sesión, en
+`data/` aparece `outlook_token_cache.json` (0600) junto a `google_token.json` e `index.sqlite3`. No hay
+que copiar nada desde el PC.
+
+**3. Iniciar sesión y primera sincronización:**
+
+```bash
+cd ~/email-mcp/deploy/pi/email-mcp
+docker compose up -d --build                                  # toma OUTLOOK_CLIENT_ID del .env
+docker compose exec email-mcp safe-mail-mcp auth outlook      # muestra una URL y un código: ábrela en cualquier equipo
+docker compose logs -f email-mcp-sync                         # sync-loop baja las dos cuentas; verás líneas [outlook]
+```
+
+`sync-loop` sincroniza Gmail y Outlook cada 15 minutos; si una cuenta falla (por ejemplo, la sesión de
+Microsoft caducó), la otra sigue y el log dice qué comando correr. La primera descarga de Outlook es
+larga (decenas de miles de correos) y se puede interrumpir: continúa donde quedó.
+
+**4. Comprobar** (en una conversación nueva de claude.ai, que es cuando aparecen las herramientas
+nuevas): `index_status(account="outlook")` debe llegar a `full_sync_done: true` con `indexed` cerca de
+`mailbox_total`.
+
+**5. Primeras pruebas de cambios: con UN correo y con UNA regla**, siguiendo los pasos de
+`docs/outlook-plan.md` (Handoff notes de M4 y M5).
+
+**Si la sesión de Microsoft caduca** (mucho tiempo sin uso), el log de `email-mcp-sync` lo dice: repite
+`docker compose exec email-mcp safe-mail-mcp auth outlook`.
 
 ---
 
@@ -188,11 +234,11 @@ Los cambios de la base de datos (tablas o columnas nuevas) se aplican solos al a
 | Contenedor | Usuario sin privilegios, solo lectura, sin capacidades, sin puertos publicados |
 | `EMAIL_MCP_REMOTE_WRITE=false` | Opcional: en remoto solo buscar/estadísticas/planes |
 | Páginas públicas `/` y `/privacy` | HTML fijo sin scripts ni datos del buzón, con CSP `default-src 'none'` |
-| Botón de pánico | Revocar Gmail en https://myaccount.google.com/permissions · `docker compose down` |
+| Botón de pánico | Revocar Gmail en https://myaccount.google.com/permissions · revocar Outlook en https://account.live.com/consent/Manage · `docker compose down` |
 
 **Capa extra opcional:** en NPM, *Access Lists* permitiendo solo las IPs de salida de Anthropic
 (`160.79.104.0/21`, `153.61.208.0/20`, según https://platform.claude.com/docs/en/api/ip-addresses).
 Anthropic no confirma que esa lista cubra los conectores de claude.ai: actívala solo después de que todo
 funcione, y si el conector deja de responder, quítala.
 
-**Actualizar** tras cambios en el código: repite el `rsync` del paso 2 y `docker compose up -d --build`.
+**Actualizar** tras cambios en el código: ver el paso 10 (`git pull` y `docker compose up -d --build`).

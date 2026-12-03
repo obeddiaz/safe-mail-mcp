@@ -25,8 +25,8 @@ descriptions are in English; the deployment guides (`deploy/pi/*.md`) and sessio
    `apply_action` executes it, after the user confirms; `undo_action` reverts exactly what changed.
    Only three tools can change a mailbox: `create_labels`, `apply_action`, `undo_action`. Keep it so.
 4. **Nothing destructive, nothing sent.** No tools that send, reply, forward, delete, move to
-   Trash/Spam, or delete labels/categories. Filters/rules may only label, archive, mark read or mark
-   important. The owner explicitly vetoed: a trash tool, `delete_label`, and unsubscribe
+   Trash/Spam, or delete labels/categories. Filters/rules may only label (Outlook: move to the rule's
+   folder), archive, mark read or mark important. The owner explicitly vetoed: a trash tool, `delete_label`, and unsubscribe
    (List-Unsubscribe requests). Do not propose them again. Outlook: folders are never deleted and mail
    is never moved to Deleted Items or Junk Email (`graph.check_write`, `OutlookProvider._destination`).
 5. **Never touch the real mailbox without asking.** Do not run `apply_action`/`undo_action`, create
@@ -102,12 +102,19 @@ Key data model facts:
   Never push: the owner pushes. Where a plan prompt says "commit", read it as "leave ready for review".
 - Record each session's changes in `docs/` (Spanish), and keep `README.md` in sync with the tools.
 - Claude.ai caches a connector's tool list per conversation: new tools appear in new conversations.
+- The public privacy page (`site/privacy.html`) lists what is read from Google and from Microsoft
+  field by field. Any change in what Gmail or Graph requests select, store or write must update it (and
+  `site/index.html` if the description changes).
+- The Outlook plan is finished (M0–M6, `docs/outlook-plan.md`); its Handoff notes are the design record.
+  Open items: the owner's one-message (M4) and one-rule (M5) tests on the real account, and whether
+  Outlook ORs several rule exceptions (if so, `outlook_rules` can allow sender exceptions on archiving rules).
 
 ## Commands
 
 ```bash
 uv run pytest -q                                  # tests
 uv run safe-mail-mcp auth gmail                   # re-authorize (PC); copy token to the Pi
+uv run safe-mail-mcp auth outlook                 # device-code sign-in (needs OUTLOOK_CLIENT_ID)
 uv run safe-mail-mcp status                       # index summary
 uv run safe-mail-mcp rules list|export|import F   # saved rules
 ```
@@ -117,8 +124,11 @@ Deploy on the Pi (owner runs it):
 ```bash
 cd ~/email-mcp && git pull && cd deploy/pi/email-mcp && docker compose up -d --build
 docker compose exec email-mcp safe-mail-mcp <command>   # CLI inside the container; data in /data
+docker compose exec email-mcp safe-mail-mcp auth outlook  # Outlook sign-in on the Pi (session in data/)
 ```
 
 Data on the Pi: `~/email-mcp/deploy/pi/email-mcp/data/` (owned by uid 10001, `0700`/`0600`).
 Google OAuth app is "In production" (unverified, personal use); scopes `gmail.modify` +
-`gmail.settings.basic`.
+`gmail.settings.basic`. Microsoft: Entra app for personal accounts, public client (device code),
+`OUTLOOK_CLIENT_ID` in the Pi's `.env`, cache `data/outlook_token_cache.json`. One server for both
+accounts: no Nginx Proxy Manager or Pocket ID changes for Outlook. Guide: `deploy/pi/GUIA-parte2.md` §11.

@@ -119,10 +119,23 @@ Los cambios de M2 están **sin commit**, listos para revisar.
   id de la carpeta nueva. Ahora eso solo se pide al cambiar correos.
 - **Tests.** 19 nuevos (311 en total).
 
+## M6: despliegue y documentación (fin del plan de Outlook)
+
+- **Despliegue.** Se mantiene la decisión de M0: un solo servidor para las dos cuentas. No hay cambios
+  en Nginx Proxy Manager ni en Pocket ID. Lo único propio de Outlook es `OUTLOOK_CLIENT_ID` en `.env`, la
+  sesión `data/outlook_token_cache.json` (la crea `auth outlook` dentro del contenedor) y `sync-loop`,
+  que ya sincroniza las dos cuentas. La guía del Pi tiene un paso 11 nuevo con todo eso.
+- **Página de privacidad.** Ahora dice qué se lee de Microsoft campo por campo, que la sesión de
+  Microsoft se guarda en el Pi, que los metadatos de cada petición pasan a Claude (para las dos cuentas)
+  y dónde revocar el acceso de Microsoft. La página de inicio menciona las dos cuentas.
+- **README y CLAUDE.md.** Instalación de Outlook, principios y permisos de Microsoft; en CLAUDE.md, que
+  la página de privacidad debe seguir a lo que hace el código, y lo que queda pendiente.
+- **Plan terminado** (M0–M6).
+
 ## Pendiente (después de M5)
 
 - El dueño prueba con UNA regla (pasos en el mensaje final) y con UN correo (M4).
-- M6: despliegue final y documentación (página de privacidad con Microsoft).
+- M6: despliegue final y documentación (hecho, ver arriba).
 
 ## Pendiente (después de M4)
 

@@ -1,31 +1,31 @@
 # safe-mail-mcp
 
-Metadata-only MCP server for organizing Gmail with Claude: rules, labels, Gmail filters and cleanup.
-Every change is previewed, confirmed and undoable. It never reads message bodies and never sends mail.
-Outlook (outlook.com) works too: indexed, searchable, and organized with the same preview → apply → undo flow (folders as labels).
+Metadata-only MCP server for organizing Gmail and Outlook.com with Claude: rules, labels or folders,
+Gmail filters, Outlook inbox rules and cleanup. Every change is previewed, confirmed and undoable. It
+never reads message bodies and never sends mail.
 
-It is a personal tool: one person runs it against their own mailbox, either locally (stdio) or on a
+It is a personal tool: one person runs it against their own mailboxes, either locally (stdio) or on a
 small home server (Raspberry Pi) reachable from claude.ai over HTTPS with OAuth.
 
 ## Principles
 
 | Principle | How it is enforced |
 |---|---|
-| **Metadata only** | Gmail is queried with `format=metadata`, a fixed header list and a `fields` mask without `snippet`. Bodies, snippets and attachments never reach the process. |
+| **Metadata only** | Gmail is queried with `format=metadata`, a fixed header list and a `fields` mask without `snippet`. Microsoft Graph requests always carry an explicit `$select` without body, bodyPreview, uniqueBody or attachments (refused in `graph.check_request`). Bodies, snippets and attachments never reach the process. |
 | **Third-party text is data** | Sender names, subjects, list IDs and label names are cleaned of control/invisible characters, truncated, and every tool result that contains them carries a note that they are data, not instructions. |
 | **Preview → apply → undo** | Tools that change the mailbox only create a *plan* (`plan_id`). Only `apply_action` executes a plan, and it is meant to be called after the user confirms. `undo_action` reverts exactly what was changed. |
-| **Nothing destructive** | No tool sends, replies, forwards, deletes or moves mail to Trash or Spam. Labels are never deleted. Gmail filters can only label, archive, mark read or mark important. |
-| **Minimal Google permissions** | `gmail.modify` (read metadata, label, archive) and `gmail.settings.basic` (create filters). Never `https://mail.google.com/`. |
+| **Nothing destructive** | No tool sends, replies, forwards, deletes or moves mail to Trash/Deleted Items or Spam/Junk. Labels and folders are never deleted. Gmail filters and Outlook rules can only label or move to a folder, archive, mark read or mark important. Graph writes are a closed list (`graph.check_write`). |
+| **Minimal permissions** | Google: `gmail.modify` (read metadata, label, archive) and `gmail.settings.basic` (create filters); never `https://mail.google.com/`. Microsoft: `User.Read`, `Mail.ReadWrite`, `MailboxSettings.ReadWrite` (inbox rules). |
 
-Only **three tools can change Gmail**: `create_labels`, `apply_action` and `undo_action`. All others
+Only **three tools can change a mailbox**: `create_labels`, `apply_action` and `undo_action`. All others
 read the local index or create previews.
 
 ## How it works
 
 ```
-Gmail API ──(metadata only)──▶ local SQLite index ◀── MCP tools (search, stats, rules, plans)
+Gmail API / Microsoft Graph ──(metadata only)──▶ local SQLite index ◀── MCP tools (search, stats, rules, plans)
                                      │
-                       plans ──▶ apply_action (after confirmation) ──▶ Gmail
+                       plans ──▶ apply_action (after confirmation) ──▶ Gmail / Outlook
                                      └──▶ actions log ──▶ undo_action
 ```
 
@@ -34,7 +34,8 @@ Gmail API ──(metadata only)──▶ local SQLite index ◀── MCP tools 
   Spam and Trash are indexed and marked, but left out of searches, stats, rules and plans unless a
   filter asks for them (`in_spam`, `in_trash`).
 - **Sync**: a first full download (hours, because of Gmail quotas; run from a terminal), then fast
-  incremental syncs from Gmail's history. On the server a loop syncs every 15 minutes.
+  incremental syncs from Gmail's history. Outlook syncs folder by folder with Graph delta queries
+  (resumable; a move never deletes a row). On the server a loop syncs both accounts every 15 minutes.
 - **Plans and actions**: a plan stores, per group of messages, the labels to add and remove. Applying
   it records only the changes that really happened, so undo is exact.
 
@@ -72,7 +73,7 @@ name folders.
 |---|---|
 | `index_status()` | Totals by folder (Gmail: inbox, archived, sent, drafts, trash, spam; Outlook: inbox, archive, custom_folders, sent, drafts, trash, spam, other, plus `mailbox_total` to compare), unread, last sync. |
 | `list_labels()` | Labels with message, unread and in-inbox counts. |
-| `search(filters, include_sent, limit, offset)` | Messages matching filters (metadata only), each with its `thread_id` and a `url` that opens the conversation in Gmail web. |
+| `search(filters, include_sent, limit, offset)` | Messages matching filters (metadata only), each with its `thread_id` and a `url` that opens the conversation in Gmail web (Outlook: the message's web link). |
 | `sender_stats(group_by, filters, …)` | Groups by sender or domain with signals: newsletter %, bulk %, auth failures, Gmail category (Outlook: `focused`, how many landed in the Focused inbox), how often you wrote to them (Sent / Sent Items recipients), sample subjects. |
 | `list_actions(limit)` | Applied actions, to review or undo. |
 | `gmail_sync()` | Pulls recent changes from Gmail into the index (does not change Gmail). |
@@ -178,7 +179,25 @@ uv run safe-mail-mcp status
 ```
 
 Data lives in `~/.config/email-mcp` (or `$EMAIL_MCP_HOME`), with `0700`/`0600` permissions:
-`google_credentials.json`, `google_token.json`, `index.sqlite3`.
+`google_credentials.json`, `google_token.json`, `outlook_token_cache.json`, `index.sqlite3`.
+
+### Outlook (personal Microsoft account)
+
+1. In [Microsoft Entra](https://entra.microsoft.com), register an app: *Personal Microsoft accounts
+   only*, no redirect URI, **Allow public client flows: Yes** (sign-in uses a device code), delegated
+   Microsoft Graph permissions `User.Read`, `Mail.ReadWrite`, `MailboxSettings.ReadWrite` (the last one
+   for inbox rules). Its *Application (client) ID* is not a secret.
+2. Sign in and sync:
+
+```bash
+export OUTLOOK_CLIENT_ID=<application client id>
+uv run safe-mail-mcp auth outlook   # prints a URL and a code to enter on any device
+uv run safe-mail-mcp sync outlook   # first full download, folder by folder (resumable)
+```
+
+The same server serves both accounts: tools take `account="gmail"` (default) or `"outlook"`, and
+`sync-loop` keeps both fresh. Revoke access at
+[account.live.com/consent/Manage](https://account.live.com/consent/Manage).
 
 ### Local use (Claude Desktop, stdio)
 
@@ -195,7 +214,8 @@ step-by-step guide for a Raspberry Pi with Docker, Nginx Proxy Manager and Pocke
 [`deploy/pi/`](deploy/pi/) (in Spanish).
 
 Environment: `EMAIL_MCP_PUBLIC_URL`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `ALLOWED_SUBJECTS`,
-`EMAIL_MCP_REMOTE_WRITE` (false hides `create_labels`, `apply_action`, `undo_action`), `PORT`.
+`EMAIL_MCP_REMOTE_WRITE` (false hides `create_labels`, `apply_action`, `undo_action`), `PORT`,
+`OUTLOOK_CLIENT_ID` (Outlook; nothing else changes for the remote setup).
 Optional `EMAIL_MCP_GMAIL_ACCOUNT` sets which signed-in account Gmail links open (an address or an
 index such as `1`); by default links use the mailbox address learnt at sync time.
 
@@ -209,7 +229,7 @@ index such as `1`); by default links use the mailbox address learnt at sync time
 | `safe-mail-mcp sync gmail\|outlook` | Full or incremental sync with a progress bar (Ctrl+C is safe; it resumes). |
 | `safe-mail-mcp sync-loop --interval 900` | Periodic sync of every account (for the server); one failing account does not stop the others. |
 | `safe-mail-mcp status` | `index_status` as JSON. |
-| `safe-mail-mcp rules list\|export\|import FILE` | Saved rules (never touches Gmail). |
+| `safe-mail-mcp rules list\|export\|import FILE` | Saved rules (never touches a mailbox). |
 | `safe-mail-mcp serve [--http]` | Run the MCP server. |
 
 `email-mcp` is kept as an alias of `safe-mail-mcp`.

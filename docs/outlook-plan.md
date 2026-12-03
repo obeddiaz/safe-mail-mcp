@@ -13,6 +13,9 @@ principles and tools as Gmail. Written so each milestone can run in a fresh Clau
 
 ## Status
 
+**The plan is done** (2026-12-03). Open items on the real account: the one-message test (M4), the
+one-rule test (M5) and the checks listed in their Handoff notes.
+
 | Milestone | State | Commit | Notes |
 |---|---|---|---|
 | M0 Provider layer | done | 8c0f42e | Gmail unchanged (tests untouched, real-index outputs identical) |
@@ -20,8 +23,8 @@ principles and tools as Gmail. Written so each milestone can run in a fresh Clau
 | M2 Outlook sync, index_status, search | done (owner check on the Pi pending) | 40b739c | Tests green (256); first full sync on the Pi and `index_status(account="outlook")` still to check |
 | M3 sender_stats, rules preview, digest | done | c8de878 | Tests green (273); try the read-only calls in a new claude.ai conversation |
 | M4 Changes: folders, archive, read; apply/undo | done (owner's one-message test pending) | bbe64b0 | Tests green (292); folders (not categories) per the owner's decision; shared-rule rename choice included |
-| M5 Outlook inbox rules from saved rules | done (owner's one-rule test pending) | uncommitted, for review | Tests green (311); moveToFolder instead of assignCategories (folders decision) |
-| M6 Deploy + docs | todo | | |
+| M5 Outlook inbox rules from saved rules | done (owner's one-rule test pending) | f1f0587 | Tests green (311); moveToFolder instead of assignCategories (folders decision) |
+| M6 Deploy + docs | done | uncommitted, for review | One server (M0 decision): no NPM/Pocket ID changes; Pi guide §11, privacy page, README |
 
 ## Handoff notes
 
@@ -291,6 +294,23 @@ What exists now:
 To check on the real account (one-rule test): that Graph accepts the rule as built (especially
 `senderContains` with `@domain`, `moveToFolder` with the Archive folder's id, `sequence` values), and how
 it shows in Outlook web (Settings → Mail → Rules).
+
+### M6 (2026-12-03) — deployment and documentation
+
+- Deployment follows the M0 decision: **one server for both accounts**. Nothing changes in Nginx Proxy
+  Manager or Pocket ID; the only additions are `OUTLOOK_CLIENT_ID` in `.env` (already in
+  `.env.example`), `data/outlook_token_cache.json` (created by `auth outlook` in the container), and
+  `sync-loop` syncing both accounts (already so since M2). The Pi was already running with Outlook signed
+  in; updating is `git pull` + `docker compose up -d --build`. Guide: `deploy/pi/GUIA-parte2.md` §11
+  (Entra app, sign-in, first sync, checks, expired session), diagram and panic button updated.
+- Privacy page: Microsoft listed field by field (message metadata through Graph with explicit `$select`,
+  headers received but only auth results and list/bulk markers kept, folder and category names, inbox
+  rules read to avoid duplicates and created from the owner's rules, profile permission only for
+  sign-in), storage of Microsoft's sign-in cache on the Pi, metadata of each request goes to Claude for
+  both accounts, revocation at account.live.com/consent/Manage. Home page mentions both mailboxes.
+- README: intro, principles (Graph `$select`, closed write list, Microsoft permissions), how it works,
+  Outlook setup. CLAUDE.md: privacy page must follow what the code selects/stores/writes, plan finished
+  and its open items, Outlook commands and deployment facts.
 
 ---
 
