@@ -423,6 +423,23 @@ def batch_modify(svc, ids: list[str], add: list[str], remove: list[str]) -> None
         )
 
 
+def list_filters(svc) -> list[dict]:
+    return execute(svc.users().settings().filters().list(userId="me")).get("filter", [])
+
+
+def create_filter(svc, criteria: dict, action: dict) -> dict:
+    # Only labels, archive, read and important ever reach here: never forward, trash or spam.
+    allowed = {"addLabelIds", "removeLabelIds"}
+    if set(action) - allowed or "TRASH" in action.get("addLabelIds", []) or "SPAM" in action.get("addLabelIds", []):
+        raise ValueError("Only label, archive, mark-read and important actions are allowed in filters.")
+    return execute(svc.users().settings().filters().create(userId="me", body={"criteria": criteria, "action": action}))
+
+
+def delete_filter(svc, filter_id: str) -> None:
+    """Only used to undo a filter this server created."""
+    execute(svc.users().settings().filters().delete(userId="me", id=filter_id))
+
+
 def create_label(svc, name: str) -> dict:
     return execute(
         svc.users().labels().create(

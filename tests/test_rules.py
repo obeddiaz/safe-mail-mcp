@@ -17,7 +17,7 @@ def all_labels(con, fake):
             continue
         lid = f"Label_{100 + i}"
         con.execute("INSERT INTO labels(account,id,name,type) VALUES(?,?,?,'user')", (gmail.ACCOUNT, lid, name))
-        fake.labels[lid] = name
+        fake.label_names[lid] = name
     con.commit()
     _, by_name = server._label_maps(con)
     return lambda name: by_name[name.lower()]

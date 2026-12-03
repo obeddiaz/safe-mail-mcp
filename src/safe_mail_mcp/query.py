@@ -32,6 +32,25 @@ SECURITY_RE = (
 # Named patterns, so a rule can say "looks like a login code" without spelling out the regex.
 SUBJECT_PRESETS = {"codes": CODES_RE, "security": SECURITY_RE}
 
+# Gmail search has no regex: the same presets as exact phrases, for Gmail filters. Each phrase must
+# match its pattern (tested), so the filter version is a narrower version of the local one.
+PRESET_PHRASES = {
+    "codes": [
+        "otp", "one-time code", "one-time password", "one-time passcode", "one-time pin",
+        "verification code", "security code", "login code", "sign-in code", "access code",
+        "confirmation code", "authentication code", "2fa code",
+        "email verification", "account verification", "identity verification", "2-step verification",
+        "two-step verification", "verify your email", "verify your account", "verification required",
+        "código de verificación", "código de seguridad", "código de acceso", "código de confirmación",
+        "verificación en dos pasos", "verificación de dos pasos", "verifica tu cuenta", "verifica tu correo",
+    ],
+    "security": [
+        "password", "contraseña", "security alert", "alerta de seguridad", "new sign-in", "new sign in",
+        "nuevo inicio de sesión", "inicio de sesión detectado", "sign-in attempt", "sign-in detected",
+        "account deletion", "delete your account", "eliminación de tu cuenta", "eliminación de la cuenta",
+    ],
+}
+
 
 class Filters(BaseModel):
     from_domain: list[str] | None = Field(None, description="Dominios del remitente; incluye subdominios (amazon.com cubre mail.amazon.com)")

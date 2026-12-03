@@ -23,12 +23,13 @@ def http_error(status: int, message: str = "") -> HttpError:
 class FakeGmail:
     def __init__(self, labels: dict[str, str] | None = None):
         self.msgs: dict[str, set[str]] = {}  # id -> label ids
-        self.labels: dict[str, str] = {      # id -> name
+        self.label_names: dict[str, str] = {  # id -> name
             "INBOX": "INBOX", "UNREAD": "UNREAD", "IMPORTANT": "IMPORTANT", "SENT": "SENT",
             "TRASH": "TRASH", "SPAM": "SPAM", **(labels or {}),
         }
         self.calls: list[tuple] = []
         self.fail_with: HttpError | None = None
+        self.saved_filters: dict[str, dict] = {}
 
     # chain: svc.users().messages().batchModify(...).execute()
     def users(self):
@@ -39,6 +40,37 @@ class FakeGmail:
 
     def labels(self):  # noqa: F811 - API method name
         return _Labels(self)
+
+    def settings(self):
+        return self
+
+    def filters(self):  # noqa: F811 - API method name
+        return _Filters(self)
+
+
+class _Filters:
+    def __init__(self, g: FakeGmail):
+        self.g = g
+
+    def list(self, userId):
+        return _Req(lambda: {"filter": list(self.g.saved_filters.values())} if self.g.saved_filters else {})
+
+    def create(self, userId, body):
+        def run():
+            fid = f"F{len(self.g.saved_filters) + 1}"
+            self.g.saved_filters[fid] = {"id": fid, **body}
+            self.g.calls.append(("filters.create", fid))
+            return self.g.saved_filters[fid]
+        return _Req(run)
+
+    def delete(self, userId, id):
+        def run():
+            if id not in self.g.saved_filters:
+                raise http_error(404, "Filter not found")
+            del self.g.saved_filters[id]
+            self.g.calls.append(("filters.delete", id))
+            return {}
+        return _Req(run)
 
 
 class _Messages:
@@ -65,13 +97,13 @@ class _Labels:
 
     def list(self, userId):
         return _Req(lambda: {"labels": [
-            {"id": i, "name": n, "type": "system" if i.isupper() else "user"} for i, n in self.g.labels.items()
+            {"id": i, "name": n, "type": "system" if i.isupper() else "user"} for i, n in self.g.label_names.items()
         ]})
 
     def create(self, userId, body):
         def run():
-            lid = f"Label_{len(self.g.labels)}"
-            self.g.labels[lid] = body["name"]
+            lid = f"Label_{len(self.g.label_names)}"
+            self.g.label_names[lid] = body["name"]
             self.g.calls.append(("labels.create", body["name"]))
             return {"id": lid, "name": body["name"]}
         return _Req(run)
