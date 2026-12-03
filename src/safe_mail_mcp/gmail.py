@@ -3,7 +3,12 @@
 Regla de seguridad: solo se piden METADATOS. Cada llamada a messages.get usa
 format=metadata + una lista fija de encabezados + `fields` que excluye `snippet`
 (que contiene texto del cuerpo). El cuerpo y los adjuntos nunca llegan a este proceso.
-No existe ninguna función para enviar, responder, reenviar, mandar a papelera ni borrar.
+No existe ninguna función para enviar, responder, reenviar, mandar a papelera ni borrar correos.
+
+Spam y Papelera: messages.list los excluye por defecto, así que se pide includeSpamTrash=True y se
+indexan con sus etiquetas SPAM/TRASH. Las búsquedas, estadísticas, reglas y planes los dejan fuera
+salvo que se pidan (filtros in_spam / in_trash). Un correo sale del índice solo cuando Gmail lo borra
+de verdad (vaciar Papelera/Spam, o a los 30 días).
 """
 
 import fcntl
@@ -197,7 +202,7 @@ def fetch_metadata(svc, con, ids, progress=None) -> int:
     queue = deque(ids)
     total = len(queue)
     saved = 0
-    removed = 0  # ya no existen o están en spam/papelera
+    removed = 0  # ya no existen en Gmail (404)
     strikes = 0  # lotes seguidos rechazados por completo por cuota
     rate = RATE_START
     while queue:
@@ -209,11 +214,8 @@ def fetch_metadata(svc, con, ids, progress=None) -> int:
         def cb(rid, resp, exc):
             nonlocal saved
             if exc is None:
-                if set(resp.get("labelIds", [])) & {"TRASH", "SPAM"}:
-                    gone.append(rid)
-                else:
-                    store.upsert_message(con, parse_message(resp))
-                    saved += 1
+                store.upsert_message(con, parse_message(resp))
+                saved += 1
             elif isinstance(exc, HttpError) and exc.resp.status == 404:
                 gone.append(rid)
             elif isinstance(exc, HttpError) and _retryable(exc):
@@ -232,9 +234,8 @@ def fetch_metadata(svc, con, ids, progress=None) -> int:
                 request_id=mid,
             )
         execute(batch)
-        store.delete_messages(con, ACCOUNT, gone)
+        removed += store.delete_messages(con, ACCOUNT, gone)
         con.commit()
-        removed += len(gone)
         if progress:
             progress("descargando", saved + removed, total)
 
@@ -262,11 +263,14 @@ def fetch_metadata(svc, con, ids, progress=None) -> int:
     return saved
 
 
-def list_ids(svc, q: str | None = None, limit: int | None = None, progress=None) -> list[str]:
+def list_ids(svc, q: str | None = None, limit: int | None = None, progress=None,
+             include_spam_trash: bool = False) -> list[str]:
     ids: list[str] = []
     token = None
     while True:
         kw = dict(userId="me", maxResults=500, fields="messages/id,nextPageToken")
+        if include_spam_trash:
+            kw["includeSpamTrash"] = True
         if q:
             kw["q"] = q
         if token:
@@ -316,7 +320,10 @@ def _sync(svc, con, max_fetch, progress) -> dict:
     sync_labels(svc, con)
     if store.get_state(con, "gmail.full_done") == "1":
         try:
-            return _incremental(svc, con)
+            res = _incremental(svc, con)
+            if store.get_state(con, "gmail.spam_trash_indexed") != "1":
+                res["spam_trash_backfill"] = _backfill_spam_trash(svc, con, max_fetch)
+            return res
         except HttpError as e:
             if e.resp.status != 404:
                 raise
@@ -329,10 +336,9 @@ def _full(svc, con, max_fetch, progress) -> dict:
     if not store.get_state(con, "gmail.pending_history"):
         prof = execute(svc.users().getProfile(userId="me"))
         store.set_state(con, "gmail.pending_history", prof["historyId"])
-    remote = set(list_ids(svc, progress=progress))
+    remote = set(list_ids(svc, progress=progress, include_spam_trash=True))
     local = {r[0] for r in con.execute("SELECT id FROM messages WHERE account=?", (ACCOUNT,))}
-    gone = local - remote
-    store.delete_messages(con, ACCOUNT, gone)
+    removed = store.delete_messages(con, ACCOUNT, local - remote)
     con.commit()
     missing = sorted(remote - local)
     todo = missing[:max_fetch]
@@ -342,14 +348,28 @@ def _full(svc, con, max_fetch, progress) -> dict:
         store.set_state(con, "gmail.history_id", store.get_state(con, "gmail.pending_history"))
         store.set_state(con, "gmail.pending_history", None)
         store.set_state(con, "gmail.full_done", "1")
+        store.set_state(con, "gmail.spam_trash_indexed", "1")  # the full listing included them
     store.set_state(con, "gmail.last_sync", int(time.time()))
     return {
         "mode": "full",
         "total_in_mailbox": len(remote),
         "fetched_now": fetched,
-        "removed_from_index": len(gone),
+        "removed_from_index": removed,
         "remaining": remaining,
     }
+
+
+def _backfill_spam_trash(svc, con, max_fetch: int) -> dict:
+    """One-time catch-up for indexes built before Spam and Trash were indexed."""
+    remote = list_ids(svc, q="in:spam OR in:trash", include_spam_trash=True)
+    known = set(store.get_labels_of(con, ACCOUNT, remote))
+    missing = sorted(set(remote) - known)
+    todo = missing[:max_fetch]
+    fetched = fetch_metadata(svc, con, todo) if todo else 0
+    remaining = len(missing) - len(todo)
+    if remaining == 0:
+        store.set_state(con, "gmail.spam_trash_indexed", "1")
+    return {"fetched": fetched, "remaining": remaining}
 
 
 def _incremental(svc, con) -> dict:
@@ -389,11 +409,11 @@ def _incremental(svc, con) -> dict:
         else:
             current[mid] -= set(lbls)
     for mid, lbls in current.items():
-        if lbls & {"TRASH", "SPAM"}:
-            deleted.add(mid)
-        else:
-            store.set_labels(con, ACCOUNT, mid, lbls)
-    store.delete_messages(con, ACCOUNT, deleted)
+        if mid not in deleted:
+            store.set_labels(con, ACCOUNT, mid, lbls)  # Spam/Trash stay indexed, with their label
+    # Only messages Gmail really deleted leave the index; history lists many that were never in it
+    # (e.g. spam that arrived and was purged), so count the rows actually removed.
+    removed = store.delete_messages(con, ACCOUNT, deleted)
     con.commit()
     added -= deleted
     fetched = fetch_metadata(svc, con, sorted(added)) if added else 0
@@ -403,7 +423,8 @@ def _incremental(svc, con) -> dict:
         "mode": "incremental",
         "new_or_changed_fetched": fetched,
         "label_changes": len(label_events),
-        "removed_from_index": len(deleted),
+        "removed_from_index": removed,
+        "deleted_events": len(deleted),
         "remaining": 0,
     }
 

@@ -30,6 +30,29 @@ class FakeGmail:
         self.calls: list[tuple] = []
         self.fail_with: HttpError | None = None
         self.saved_filters: dict[str, dict] = {}
+        self.subjects: dict[str, str] = {}      # id -> subject, for messages.get
+        self.history_pages: list[dict] = []     # what history.list returns, page by page
+        self.history_id = "500"
+        self.list_calls: list[dict] = []
+
+    # ---- reading (sync)
+    def getProfile(self, userId):
+        return _Req(lambda: {"historyId": self.history_id, "emailAddress": "me@example.com",
+                             "messagesTotal": len(self.msgs)})
+
+    def history(self):
+        return _History(self)
+
+    def new_batch_http_request(self, callback):
+        return _Batch(callback)
+
+    def message_resource(self, mid: str) -> dict:
+        return {
+            "id": mid, "threadId": "t" + mid, "labelIds": sorted(self.msgs[mid]), "internalDate": "1700000000000",
+            "sizeEstimate": 100,
+            "payload": {"headers": [{"name": "From", "value": f"Sender <s@{mid}.example>"},
+                                    {"name": "Subject", "value": self.subjects.get(mid, "Hello")}]},
+        }
 
     # chain: svc.users().messages().batchModify(...).execute()
     def users(self):
@@ -46,6 +69,34 @@ class FakeGmail:
 
     def filters(self):  # noqa: F811 - API method name
         return _Filters(self)
+
+
+class _Batch:
+    def __init__(self, callback):
+        self.callback = callback
+        self.items = []
+
+    def add(self, req, request_id):
+        self.items.append((request_id, req))
+
+    def execute(self):
+        for rid, req in self.items:
+            try:
+                self.callback(rid, req.execute(), None)
+            except HttpError as e:
+                self.callback(rid, None, e)
+
+
+class _History:
+    def __init__(self, g):
+        self.g = g
+
+    def list(self, userId, startHistoryId, maxResults, pageToken=None):
+        def run():
+            page = dict(self.g.history_pages.pop(0)) if self.g.history_pages else {}
+            page.setdefault("historyId", self.g.history_id)
+            return page
+        return _Req(run)
 
 
 class _Filters:
@@ -76,6 +127,24 @@ class _Filters:
 class _Messages:
     def __init__(self, g: FakeGmail):
         self.g = g
+
+    def list(self, userId, maxResults, fields, q=None, includeSpamTrash=False, pageToken=None):
+        def run():
+            self.g.list_calls.append({"q": q, "includeSpamTrash": includeSpamTrash})
+            ids = sorted(self.g.msgs)
+            if not includeSpamTrash:
+                ids = [i for i in ids if not self.g.msgs[i] & {"SPAM", "TRASH"}]
+            if q == "in:spam OR in:trash":
+                ids = [i for i in ids if self.g.msgs[i] & {"SPAM", "TRASH"}]
+            return {"messages": [{"id": i} for i in ids]} if ids else {}
+        return _Req(run)
+
+    def get(self, userId, id, format, metadataHeaders, fields):
+        def run():
+            if id not in self.g.msgs:
+                raise http_error(404, "Not Found")
+            return self.g.message_resource(id)
+        return _Req(run)
 
     def batchModify(self, userId, body):
         def run():

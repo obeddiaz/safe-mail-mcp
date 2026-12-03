@@ -21,6 +21,8 @@ _UNSUPPORTED = {
     "ids": "lists specific messages; a filter applies to future mail",
     "in_inbox": "depends on the inbox state, but a filter runs when mail arrives",
     "unread": "depends on read state, but a filter runs when mail arrives",
+    "in_spam": "Gmail filters do not act on Spam",
+    "in_trash": "Gmail filters do not act on Trash",
     "after": "depends on dates, but a filter runs when mail arrives",
     "before": "depends on dates, but a filter runs when mail arrives",
     "no_user_labels": "depends on labels added later, but a filter runs when mail arrives",

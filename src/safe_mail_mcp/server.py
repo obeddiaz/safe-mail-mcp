@@ -126,7 +126,8 @@ def _apply_label_groups(svc, con, groups: list[dict]) -> tuple[dict, int, int]:
 
 def gmail_sync() -> dict:
     """Trae al índice local los cambios recientes de Gmail (incremental, rápido). No llamar al inicio de
-    cada conversación: solo si el usuario pide datos recientes. La descarga completa inicial NO se hace aquí,
+    cada conversación: solo si el usuario pide datos recientes. Indexa también Spam y Papelera (marcados);
+    removed_from_index cuenta solo los correos que de verdad salieron del índice. La descarga completa inicial NO se hace aquí,
     sino en la terminal con `uv run email-mcp sync gmail` (tarda horas por las cuotas de Google)."""
     con = store.connect()
     if store.get_state(con, "gmail.full_done") != "1":
@@ -152,19 +153,37 @@ def gmail_sync() -> dict:
     return res
 
 
+# Where each indexed message counts in index_status: first matching folder wins, so the parts add up.
+_FOLDER_SQL = """CASE
+    WHEN instr(labels, ',SPAM,')>0 THEN 'spam'
+    WHEN instr(labels, ',TRASH,')>0 THEN 'trash'
+    WHEN instr(labels, ',DRAFT,')>0 THEN 'drafts'
+    WHEN instr(labels, ',SENT,')>0 THEN 'sent'
+    WHEN instr(labels, ',INBOX,')>0 THEN 'inbox'
+    ELSE 'archived' END"""
+
+
 def index_status() -> dict:
-    """Resumen del índice local: totales, no leídos, en bandeja de entrada, última sincronización."""
+    """Resumen del índice local: total y desglose por carpeta (inbox, archived, sent, drafts, trash, spam),
+    no leídos, última sincronización. Spam y Papelera están indexados pero las búsquedas los excluyen
+    salvo que se pidan con in_spam / in_trash."""
     con = store.connect()
     a = gmail.ACCOUNT
     one = lambda q: con.execute(q, (a,)).fetchone()[0]
     last = store.get_state(con, "gmail.last_sync")
+    folders = {k: 0 for k in ("inbox", "archived", "sent", "drafts", "trash", "spam")}
+    for folder, n in con.execute(f"SELECT {_FOLDER_SQL} f, COUNT(*) FROM messages WHERE account=? GROUP BY f", (a,)):
+        folders[folder] = n
     return {
         "gmail": {
-            "indexed": one("SELECT COUNT(*) FROM messages WHERE account=?"),
+            "indexed": sum(folders.values()),
+            "by_folder": folders,
             "in_inbox": one("SELECT COUNT(*) FROM messages WHERE account=? AND instr(labels, ',INBOX,')>0"),
-            "unread": one("SELECT COUNT(*) FROM messages WHERE account=? AND instr(labels, ',UNREAD,')>0"),
+            "unread": one("SELECT COUNT(*) FROM messages WHERE account=? AND instr(labels, ',UNREAD,')>0 "
+                          "AND instr(labels, ',SPAM,')=0 AND instr(labels, ',TRASH,')=0"),
             "distinct_domains": one("SELECT COUNT(DISTINCT from_domain) FROM messages WHERE account=?"),
             "full_sync_done": store.get_state(con, "gmail.full_done") == "1",
+            "spam_and_trash_indexed": store.get_state(con, "gmail.spam_trash_indexed") == "1",
             "last_sync": datetime.fromtimestamp(int(last)).isoformat() if last else None,
         }
     }
@@ -187,7 +206,7 @@ def list_labels() -> dict:
     types = {r["id"]: r["type"] for r in con.execute("SELECT id,type FROM labels WHERE account=?", (gmail.ACCOUNT,))}
     return {
         "note": UNTRUSTED,
-        "counts_from": "local index (Spam and Trash not included)",
+        "counts_from": "local index (includes Spam and Trash once they are indexed)",
         "labels": sorted(
             ({"id": i, "name": n, "type": types.get(i), "count": counts.get(i, 0),
               "unread": unread.get(i, 0), "in_inbox": inbox.get(i, 0)} for i, n in by_id.items()),

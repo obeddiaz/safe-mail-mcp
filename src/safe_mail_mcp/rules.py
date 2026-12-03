@@ -212,6 +212,10 @@ def describe_filters(f: query.Filters) -> str:
         parts.append("is in the inbox" if f.in_inbox else "is archived")
     if f.unread is not None:
         parts.append("is unread" if f.unread else "is read")
+    if f.in_spam is not None:
+        parts.append("is in Spam" if f.in_spam else "is not in Spam")
+    if f.in_trash is not None:
+        parts.append("is in Trash" if f.in_trash else "is not in Trash")
     if f.after:
         parts.append(f"date on or after {f.after}")
     if f.before:

@@ -64,6 +64,8 @@ class Filters(BaseModel):
     category: list[str] | None = Field(None, description="Gmail inbox category, any of: primary, social, promotions, updates, forums")
     no_user_labels: bool | None = Field(None, description="true: message has no user label; false: it has at least one")
     in_inbox: bool | None = None
+    in_spam: bool | None = Field(None, description="Spam and Trash are left out unless asked for: true = only Spam, false = not Spam")
+    in_trash: bool | None = Field(None, description="true = only Trash, false = not Trash (Trash is left out unless asked for)")
     unread: bool | None = None
     after: str | None = Field(None, description="Fecha YYYY-MM-DD (inclusive)")
     before: str | None = Field(None, description="Fecha YYYY-MM-DD (exclusiva)")
@@ -113,10 +115,22 @@ def where(con, f: Filters | None, include_sent: bool = False) -> tuple[str, list
     p: list = [gmail.ACCOUNT]
     if not include_sent:
         w.append("instr(m.labels, ',SENT,')=0 AND instr(m.labels, ',DRAFT,')=0")
+    # Spam and Trash are indexed but stay out of searches, stats, rules and plans unless a filter
+    # (or a nested one) asks about that folder.
+    for fld, lbl in (("in_spam", "SPAM"), ("in_trash", "TRASH")):
+        if f is None or not _asks(f, fld):
+            w.append(f"instr(m.labels, ',{lbl},')=0")
     if f is None:
         return " AND ".join(w), p
     cw, cp = _conditions(con, f)
     return " AND ".join(w + cw), p + cp
+
+
+def _asks(f: Filters, fld: str) -> bool:
+    """True if f or a nested filter sets `fld` (in_spam / in_trash)."""
+    if getattr(f, fld) is not None:
+        return True
+    return any(_asks(s, fld) for s in (f.any_of or []) + ([f.exclude] if f.exclude else []))
 
 
 def _conditions(con, f: Filters) -> tuple[list[str], list]:
@@ -163,7 +177,7 @@ def _conditions(con, f: Filters) -> tuple[list[str], list]:
     if f.no_user_labels is not None:
         # User label IDs always start with "Label_"; system labels are upper-case words.
         w.append(f"instr(m.labels, ',Label_'){'=' if f.no_user_labels else '>'}0")
-    for flag, lbl in ((f.in_inbox, "INBOX"), (f.unread, "UNREAD")):
+    for flag, lbl in ((f.in_inbox, "INBOX"), (f.unread, "UNREAD"), (f.in_spam, "SPAM"), (f.in_trash, "TRASH")):
         if flag is not None:
             w.append(f"instr(m.labels, ',{lbl},'){'>' if flag else '='}0")
     if f.after:

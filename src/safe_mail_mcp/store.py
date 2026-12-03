@@ -135,8 +135,10 @@ def _regexp(pattern, value) -> int:
     return int(bool(value) and _compiled(pattern).search(value) is not None)
 
 
-def delete_messages(con, account, ids):
-    con.executemany("DELETE FROM messages WHERE account=? AND id=?", [(account, i) for i in ids])
+def delete_messages(con, account, ids) -> int:
+    """Deletes from the index; returns how many rows were really there (not how many ids were given)."""
+    cur = con.executemany("DELETE FROM messages WHERE account=? AND id=?", [(account, i) for i in ids])
+    return max(cur.rowcount, 0)
 
 
 def get_labels_of(con, account, ids) -> dict[str, set[str]]:
