@@ -99,6 +99,14 @@ pendiente. El detalle técnico de cada paso está en su commit (`git show <commi
   existían.
 - `index_status` desglosa por carpeta: inbox, archived, sent, drafts, trash y spam (suman el total).
 
+### Paso 6: enlaces (`<commit>`)
+- Los resultados de `search`, y los ejemplos de `preview_action` y `merge_labels`, incluyen
+  `thread_id` y `url`, que abre la conversación en Gmail web.
+- El enlace usa la dirección del buzón (`/mail/u/<dirección>/`), que el servidor obtiene al
+  sincronizar. Así abre la cuenta correcta aunque haya varias abiertas en el navegador. Se puede
+  cambiar con `EMAIL_MCP_GMAIL_ACCOUNT`.
+- Los correos en Spam o Papelera enlazan a esa carpeta.
+
 ### Documentación
 - `README.md`: qué hace el servidor, sus principios, todas las herramientas, instalación, línea de
   comandos y desarrollo.
@@ -111,7 +119,6 @@ pendiente. El detalle técnico de cada paso está en su commit (`git show <commi
 
 | Paso | Qué cubrirá |
 |---|---|
-| 6. Enlaces | `thread_id` y un enlace directo a Gmail web en los resultados de búsqueda. |
 | 7. Desuscribirse | `unsubscribe(remitente \| plan_id)`: baja con un clic (RFC 8058) cuando el remitente la ofrece y está firmada con DKIM; si no, devolver el enlace o `mailto:` para que el usuario lo haga. Vista previa y confirmación; cada intento queda registrado; no se puede deshacer. Solo URLs `https`, sin redirecciones y sin direcciones de red privadas (el servidor está en casa). |
 | 9. Resumen | `digest(since)`: correos nuevos en Jobs/Recruiters, Security, Finance y Review desde la última revisión, compacto para una tarea programada. |
 | ~~8. Papelera~~ | Descartado. |

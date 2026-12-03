@@ -1,10 +1,12 @@
 """Servidor MCP: organizar correo usando solo metadatos."""
 
 import functools
+import os
 import secrets
 import time
 from collections import Counter
 from datetime import datetime
+from urllib.parse import quote
 
 from googleapiclient.errors import HttpError
 from mcp.server.mcpserver import MCPServer
@@ -50,10 +52,25 @@ def _svc():
     return gmail.service(interactive=False)
 
 
-def _row_out(r, by_id) -> dict:
+def _gmail_account(con) -> str:
+    """Which signed-in Gmail account a link opens: EMAIL_MCP_GMAIL_ACCOUNT (an address or an index
+    like 0), else the mailbox address learnt at sync time, else the first account (0). An address is
+    safer than an index: with several accounts signed in, /u/0 may be a different one."""
+    return os.environ.get("EMAIL_MCP_GMAIL_ACCOUNT", "").strip() or store.get_state(con, "gmail.address") or "0"
+
+
+def gmail_link(account: str, thread_id: str, labels) -> str:
+    folder = "spam" if "SPAM" in labels else "trash" if "TRASH" in labels else "all"
+    return f"https://mail.google.com/mail/u/{quote(account, safe='@.')}/#{folder}/{quote(thread_id, safe='')}"
+
+
+def _row_out(r, by_id, account: str = "0") -> dict:
     lbls = [x for x in r["labels"].split(",") if x]
+    thread = r["thread_id"] or r["id"]
     return {
         "id": r["id"],
+        "thread_id": thread,
+        "url": gmail_link(account, thread, lbls),
         "date": datetime.fromtimestamp(r["date"]).strftime("%Y-%m-%d %H:%M"),
         "from": f'{r["from_name"]} <{r["from_addr"]}>' if r["from_name"] else r["from_addr"],
         "subject": r["subject"],
@@ -245,7 +262,8 @@ def search(filters: Filters | None = None, include_sent: bool = False, limit: in
         [*params, max(1, min(limit, 200)), max(0, offset)],
     ).fetchall()
     by_id, _ = _label_maps(con)
-    return {"note": UNTRUSTED, "total": total, "results": [_row_out(r, by_id) for r in rows]}
+    acct = _gmail_account(con)
+    return {"note": UNTRUSTED, "total": total, "results": [_row_out(r, by_id, acct) for r in rows]}
 
 
 def sender_stats(
@@ -363,7 +381,7 @@ def preview_action(
         "will_add": [by_id.get(x, x) for x in add],
         "will_remove": [by_id.get(x, x) for x in rem],
         "top_domains": [{"domain": d["d"], "count": d["n"]} for d in doms],
-        "sample": [_row_out(r, by_id) for r in sample],
+        "sample": [_row_out(r, by_id, _gmail_account(con)) for r in sample],
     }
 
 
@@ -729,7 +747,7 @@ def merge_labels(source: str, target: str) -> dict:
         "from": sname,
         "to": tname,
         "rules_updated": affected,
-        "sample": [_row_out(r, by_id) for r in sample],
+        "sample": [_row_out(r, by_id, _gmail_account(con)) for r in sample],
         "after": f"'{sname}' stays in Gmail, empty; you can remove it there if you want.",
     }
     if sub:

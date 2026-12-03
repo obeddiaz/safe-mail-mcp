@@ -318,6 +318,10 @@ def sync(svc, con, max_fetch: int = 2000, progress=None) -> dict:
 
 def _sync(svc, con, max_fetch, progress) -> dict:
     sync_labels(svc, con)
+    if not store.get_state(con, "gmail.address"):
+        # For Gmail web links (/mail/u/<address>/), which open the right account even with several signed in.
+        prof = execute(svc.users().getProfile(userId="me"))
+        store.set_state(con, "gmail.address", clean(prof.get("emailAddress", ""), 200).lower() or None)
     if store.get_state(con, "gmail.full_done") == "1":
         try:
             res = _incremental(svc, con)

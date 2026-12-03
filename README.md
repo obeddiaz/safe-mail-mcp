@@ -46,7 +46,7 @@ Gmail API ──(metadata only)──▶ local SQLite index ◀── MCP tools 
 |---|---|
 | `index_status()` | Totals by folder (inbox, archived, sent, drafts, trash, spam), unread, last sync. |
 | `list_labels()` | Labels with message, unread and in-inbox counts. |
-| `search(filters, include_sent, limit, offset)` | Messages matching filters (metadata only). |
+| `search(filters, include_sent, limit, offset)` | Messages matching filters (metadata only), each with its `thread_id` and a `url` that opens the conversation in Gmail web. |
 | `sender_stats(group_by, filters, …)` | Groups by sender or domain with signals: newsletter %, bulk %, auth failures, Gmail category, how often you wrote to them, sample subjects. |
 | `list_actions(limit)` | Applied actions, to review or undo. |
 | `gmail_sync()` | Pulls recent changes from Gmail into the index (does not change Gmail). |
@@ -145,6 +145,8 @@ step-by-step guide for a Raspberry Pi with Docker, Nginx Proxy Manager and Pocke
 
 Environment: `EMAIL_MCP_PUBLIC_URL`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `ALLOWED_SUBJECTS`,
 `EMAIL_MCP_REMOTE_WRITE` (false hides `create_labels`, `apply_action`, `undo_action`), `PORT`.
+Optional `EMAIL_MCP_GMAIL_ACCOUNT` sets which signed-in account Gmail links open (an address or an
+index such as `1`); by default links use the mailbox address learnt at sync time.
 
 ### Command line
 
