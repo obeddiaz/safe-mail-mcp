@@ -15,7 +15,7 @@ principles and tools as Gmail. Written so each milestone can run in a fresh Clau
 
 | Milestone | State | Commit | Notes |
 |---|---|---|---|
-| M0 Provider layer | todo | | |
+| M0 Provider layer | done | da83a50 | Gmail unchanged (tests untouched, real-index outputs identical) |
 | M1 Outlook login + Graph check | todo | | |
 | M2 Outlook sync, index_status, search | todo | | |
 | M3 sender_stats, rules preview, digest | todo | | |
@@ -26,6 +26,47 @@ principles and tools as Gmail. Written so each milestone can run in a fresh Clau
 ## Handoff notes
 
 (Each session appends what the next one must know: decisions taken, surprises, what is left.)
+
+### M0 (2026-12-02) — provider layer
+
+Decisions confirmed by the owner: **one server for both accounts**; **saved rules are shared** with an
+optional `accounts` scope (no `account` column in `rules`, no schema change).
+
+What exists now:
+- `providers.py`: `Provider` base class (all methods the shared code calls), `GmailProvider`, registry
+  `PROVIDERS = {"gmail": ...}`, `get(account)`, `Account = Literal["gmail"]` (the tools' `account`
+  type), `account_key(account, key)`, `FOLDER_SQL`, Gmail links (`gmail_link`, `gmail_account`).
+  Members to implement for Outlook: `client`, `sync(client, con, max_fetch, progress=None)`,
+  `full_sync_done`, `status` (index_status block), `modify(client, ids, add, remove)`, `sync_labels`,
+  `create_label`, `rename_label`, `link`/`linker`, `user_label_prefix` (e.g. `Cat:`), `categories`
+  (`{}` for Outlook), `allowed_system_labels`, optionally `remote_search_ids`.
+- `errors.py`: `AuthRequired`, `SyncBusy`; raise these from the Outlook code so `_friendly_errors` and
+  sync-loop handle them. Graph HTTP errors still need a readable branch in `_friendly_errors` (M1).
+- **Canonical labels**: every provider writes `INBOX`, `UNREAD`, `SENT`, `DRAFT`, `SPAM`, `TRASH`,
+  `IMPORTANT` into `messages.labels`; `query.where`, `FOLDER_SQL`, rules and digest rely on it. M2 maps
+  Outlook folders onto these (Junk Email → `SPAM`, Deleted Items → `TRASH`, ...); archive in Outlook is a
+  move, so `modify` must translate "remove INBOX" into a move to Archive (and undo back) in M4.
+- Tools with `account` (default `"gmail"`): list_labels, create_labels, search, sender_stats,
+  preview_action, run_rules, describe_rules, list_rules, set_rules_auto_preview, rename_label,
+  merge_labels, digest; `index_status(account=None)` = every account; `list_actions(account=None)`.
+  apply/undo read `plans.account` / `actions.account`. Gmail-only by name: `gmail_sync`,
+  `export_filters_xml`, `create_gmail_filter`.
+- State keys: Gmail keeps `rules.cursor`, `rules.auto_preview`, `digest.last_check`, `digest.floor`;
+  other accounts get `<account>.<key>` (e.g. `outlook.rules.cursor`). `digest_seen` is per account.
+- Rules: `Rule.accounts` (None = all); `rules.run(..., account)` skips rules out of scope and rules with
+  conditions the provider cannot evaluate (`category`, `gmail_query`) with a reason; label names resolve
+  in that account's labels. `gmail_filters.convert_all` ignores rules not running on Gmail.
+- `cli sync-loop` loops over `PROVIDERS`, logging `[account]` when there are several; one failing does
+  not stop the others. `auth`/`sync` still accept only `gmail`.
+
+To add Outlook (M1/M2): write `outlook.py` (+ `OutlookProvider` in providers.py), add it to `PROVIDERS`
+and `"outlook"` to `Account` only when sync works (so claude.ai never offers a half-working account).
+Open point for M3/M4: a shared rule renamed in one mailbox only (`rename_label_refs` renames in every rule
+that runs on that account, which includes shared rules, so the other account's label/category name
+then no longer matches; decide: scope the rule, or rename in both).
+
+Tests: `tests/test_providers.py` registers a fake second provider (`OtherProvider`) with monkeypatch;
+reuse it for Outlook-independent shared behavior.
 
 ---
 
