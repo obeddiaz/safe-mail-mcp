@@ -103,4 +103,5 @@ Detalle en el plan, tabla Decisions.
 
 ### Pendiente
 
-- En el Pi: poner `OUTLOOK_CLIENT_ID` en `.env` e iniciar sesión allí (o copiar la caché).
+- Hecho: el Pi se desplegó con M0 y M1, tiene `OUTLOOK_CLIENT_ID` en `.env` y la sesión de Outlook iniciada
+  allí. Siguiente: M2 (sincronizar Outlook al índice).

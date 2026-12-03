@@ -85,8 +85,8 @@ reuse it for Outlook-independent shared behavior.
   place that calls Graph without the client (a GET, on purpose).
 - Sign-in done on the PC (2026-12-02): all three scopes granted, refresh token saved, cache 0600.
   Microsoft does **not** list `offline_access` in the returned scopes; the CLI now checks for a saved
-  refresh token instead (95757d8). The Pi still needs `OUTLOOK_CLIENT_ID` in `.env` and its own
-  `auth outlook` (or a copy of `outlook_token_cache.json` into `data/`, owned by 10001, 0600).
+  refresh token instead (95757d8). The Pi (deployed with M0+M1) has `OUTLOOK_CLIENT_ID` in `.env` and its
+  own signed-in session (`auth outlook` run in the container, 2026-12-02); Gmail keeps working there.
 
 #### `outlook-check` results (real account, 2026-12-02; counts only)
 
