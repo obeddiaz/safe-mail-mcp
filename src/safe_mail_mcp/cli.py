@@ -80,10 +80,29 @@ def _sync_loop(interval: int) -> None:
         time.sleep(interval)
 
 
+def _outlook(cmd: str) -> None:
+    from . import graph, outlook_auth, outlook_check
+    from .config import OUTLOOK_SCOPES
+
+    if cmd == "auth":
+        info = outlook_auth.authorize()
+        # Microsoft may return scopes with the Graph prefix (https://graph.microsoft.com/Mail.ReadWrite).
+        granted = {s.rsplit("/", 1)[-1].lower() for s in info["scopes"].split()}
+        print(f"✔ Outlook signed in: {info['username']}")
+        for scope in OUTLOOK_SCOPES + ["offline_access"]:
+            print(f"  {'✔' if scope.lower() in granted else '✘'} {scope}")
+        return
+    outlook_auth.access_token()  # fail fast with the sign-in hint instead of six failed checks
+    client = graph.GraphClient(outlook_auth.access_token, log=lambda m: print(m, file=sys.stderr, flush=True))
+    print(json.dumps(outlook_check.run(client), ensure_ascii=False, indent=1))
+
+
 def main() -> None:
     p = argparse.ArgumentParser(prog="safe-mail-mcp")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("auth", help="Iniciar sesión (abre el navegador)").add_argument("provider", choices=["gmail"])
+    sub.add_parser("auth", help="Sign in (Gmail opens the browser; Outlook prints a code to enter on any device)"
+                   ).add_argument("provider", choices=["gmail", "outlook"])
+    sub.add_parser("outlook-check", help="Read-only checks of the Outlook account (counts and formats only)")
     sub.add_parser("sync", help="Sincronización completa con progreso").add_argument("provider", choices=["gmail"])
     sub.add_parser("status", help="Estado del índice local")
     rl = sub.add_parser("rules", help="Saved rules: list, export to JSON, import from JSON (never touches Gmail)")
@@ -102,6 +121,15 @@ def main() -> None:
         else:
             from .server import mcp
             mcp.run()
+        return
+
+    if args.cmd == "outlook-check" or (args.cmd == "auth" and args.provider == "outlook"):
+        from .errors import AuthRequired
+        try:
+            _outlook(args.cmd)
+        except AuthRequired as e:
+            print(f"✘ {e}", file=sys.stderr)
+            sys.exit(1)
         return
 
     from . import gmail, store

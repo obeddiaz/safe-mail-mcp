@@ -17,7 +17,8 @@ descriptions are in English; the deployment guides (`deploy/pi/*.md`) and sessio
 
 1. **Metadata only.** Never fetch message bodies, snippets/previews or attachments. Gmail: `format=metadata`,
    fixed header list, `fields` without `snippet`. Outlook/Graph: always an explicit `$select`, never
-   `body`, `bodyPreview`, `uniqueBody` or attachments.
+   `body`, `bodyPreview`, `uniqueBody` or attachments (enforced in `graph.check_request`; go through
+   `GraphClient`, never call Graph with `requests` directly).
 2. **Third-party text is data.** Sender names, subjects, list IDs and label/category names are cleaned
    with `sanitize.clean` and every tool output containing them carries the `UNTRUSTED` note.
 3. **Preview → apply → undo.** Any change to a mailbox is first a plan (`plan_id`); only
@@ -38,6 +39,9 @@ descriptions are in English; the deployment guides (`deploy/pi/*.md`) and sessio
 | `src/safe_mail_mcp/server.py` | MCP tools, plans (`_create_plan`, `apply_action` dispatch by plan `kind`), undo, tool registration (`READ_TOOLS`, `WRITE_TOOLS`), `_friendly_errors` (expected errors → `ToolError`) |
 | `src/safe_mail_mcp/providers.py` | `Provider` interface, registry `PROVIDERS` / `get(account)`, `Account` Literal (tool param), `GmailProvider`, Gmail links, `account_key` |
 | `src/safe_mail_mcp/errors.py` | `AuthRequired`, `SyncBusy` shared by providers (`gmail.AuthRequired` is the same class) |
+| `src/safe_mail_mcp/outlook_auth.py` | Outlook sign-in (MSAL public client, consumers authority, device code); cache `outlook_token_cache.json` 0600 in the data dir; `OUTLOOK_CLIENT_ID` env |
+| `src/safe_mail_mcp/graph.py` | Graph client: `check_request` refuses message requests without `$select` or with body/bodyPreview/uniqueBody/attachments/`$expand`/`$value`; always `Prefer: IdType="ImmutableId"`; 429/503/504 retry; `$batch` ≤20. Reads only so far |
+| `src/safe_mail_mcp/outlook_check.py` | `safe-mail-mcp outlook-check`: read-only report (counts/formats only) |
 | `src/safe_mail_mcp/gmail.py` | Gmail API: auth (token loaded with its own scopes; `authorize()` always opens consent), metadata fetch with adaptive rate, full + incremental (history) sync, label/filter calls |
 | `src/safe_mail_mcp/store.py` | SQLite schema, additive migrations (`MIGRATIONS`), `regexp` SQL function |
 | `src/safe_mail_mcp/query.py` | `Filters` model → SQL; subject presets (`codes`, `security`) as regex and as Gmail phrases |

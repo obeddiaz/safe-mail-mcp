@@ -14,7 +14,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import digest as digest_mod
-from . import gmail, gmail_filters, providers, query, rules, store
+from . import gmail, gmail_filters, graph, providers, query, rules, store
 from .errors import AuthRequired, SyncBusy
 from .sanitize import clean
 
@@ -920,6 +920,8 @@ def _friendly_errors(fn):
             raise ToolError(str(e)) from e
         except HttpError as e:
             raise ToolError(_http_error_text(e)) from e
+        except graph.GraphError as e:
+            raise ToolError(str(e)) from e
 
     return wrapper
 

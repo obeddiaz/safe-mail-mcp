@@ -9,6 +9,7 @@ dependencies = [
     "google-auth-oauthlib>=1.2",
     "google-auth-httplib2>=0.2",
     "pyjwt[crypto]>=2.8",
+    "msal>=1.28",
 ]
 
 [project.scripts]

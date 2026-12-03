@@ -169,6 +169,8 @@ index such as `1`); by default links use the mailbox address learnt at sync time
 | Command | What it does |
 |---|---|
 | `safe-mail-mcp auth gmail` | Always opens Google's consent page and saves a new token; prints the granted permissions. |
+| `safe-mail-mcp auth outlook` | Outlook sign-in with a device code: prints a URL and a code to enter on any device (works inside `docker compose exec`). Needs `OUTLOOK_CLIENT_ID`. |
+| `safe-mail-mcp outlook-check` | Read-only checks of the Outlook account for the Outlook plan; prints counts, field names and formats only (no subjects, senders or folder names). |
 | `safe-mail-mcp sync gmail` | Full or incremental sync with a progress bar. |
 | `safe-mail-mcp sync-loop --interval 900` | Periodic sync (for the server). |
 | `safe-mail-mcp status` | `index_status` as JSON. |
@@ -192,6 +194,9 @@ real index.
 | `providers.py` | Provider interface and registry (`account` → provider); Gmail provider, Gmail links |
 | `gmail.py` | Gmail API: auth, metadata fetch, sync, label and filter calls |
 | `errors.py` | Errors shared by providers (`AuthRequired`, `SyncBusy`) |
+| `outlook_auth.py` | Outlook sign-in: MSAL public client, device code, token cache (0600) in the data dir |
+| `graph.py` | Microsoft Graph client: forced `$select` without content fields, immutable ids, throttling, `$batch` |
+| `outlook_check.py` | Read-only checks behind `outlook-check` |
 | `digest.py` | Digest of new mail in key labels |
 | `store.py` | SQLite schema, migrations, helpers |
 | `query.py` | Filters → SQL, subject presets |
