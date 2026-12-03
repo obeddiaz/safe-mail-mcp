@@ -17,7 +17,7 @@ principles and tools as Gmail. Written so each milestone can run in a fresh Clau
 |---|---|---|---|
 | M0 Provider layer | done | da83a50 | Gmail unchanged (tests untouched, real-index outputs identical) |
 | M1 Outlook login + Graph check | done | 4b06e33, 95757d8 | Sign-in works on the PC; check results in Handoff notes; mapping table corrected |
-| M2 Outlook sync, index_status, search | todo | | |
+| M2 Outlook sync, index_status, search | done (owner check on the Pi pending) | uncommitted, for review | Tests green (256); first full sync on the Pi and `index_status(account="outlook")` still to check |
 | M3 sender_stats, rules preview, digest | todo | | |
 | M4 Changes: categories, archive, read; apply/undo | todo | | |
 | M5 Outlook inbox rules from saved rules | todo | | |
@@ -109,6 +109,58 @@ play the role of Gmail categories (e.g. a pseudo-label); decide in M2.
 
 **Decided by the owner (after M1): Outlook labels are folders** (see "Outlook labels are folders" in
 Decisions). Categories are not used for rules.
+
+### M2 (2026-12-03) — Outlook sync, index_status, search
+
+Working rule from now on (owner): **no commits at the end of a milestone**. Changes stay uncommitted for
+the owner to review; commit only when asked (also in CLAUDE.md). Read "commit" in the prompts below that way.
+
+What exists now:
+- `outlook.py`: `sync(client, con, max_fetch, progress)` with file lock `outlook-sync.lock` (`SyncBusy`).
+  Each run: well-known folder ids in one `$batch`, folder tree walk (`includeHiddenFolders=true`), labels
+  table rebuilt, then one delta query per folder, then verification of removal candidates.
+- Folder → labels: inbox `INBOX`, sentitems `SENT`, drafts `DRAFT`, junkemail `SPAM`, deleteditems `TRASH`,
+  archive `ARCHIVE`, outbox/conversationhistory/scheduled/clutter → their upper-case name; custom folder
+  `Folder:<folder id>` (labels table name = path `Parent/Child`, `/` in a name becomes `-`). Sub-folders of
+  Junk / Deleted Items also carry `SPAM` / `TRASH`; when a folder moves under Deleted Items its rows are
+  relabelled without refetching. Flags: `UNREAD`, `IMPORTANT` (importance high), `FOCUSED`
+  (inferenceClassification focused; decided here: a plain label, not a Gmail-like category, so
+  `Provider.categories` stays `{}` and the `category` filter remains Gmail-only), `Cat:<name>` (commas
+  removed).
+- Not synced: hidden folders, Search Folders, Recoverable Items (their ids are collected so a message found
+  there counts as gone).
+- New columns (additive migrations): `messages.folder_id`, `messages.web_link` (only kept if the host is
+  outlook.live.com / outlook.office.com / outlook.office365.com). `size` is 0 for Outlook (Graph needs
+  `$expand` of an extended property for it, which `check_request` refuses).
+- State: `outlook.folders` (snapshot incl. folder labels), `outlook.delta` = `{folder: {"delta": link} |
+  {"next": link}}` saved after every page (a first pass resumes from its nextLink), `outlook.full_done`
+  (all folders have a deltaLink), `outlook.mailbox_total` (sum of totalItemCount), `outlook.last_sync`.
+  `max_fetch` limits first passes only (stops at a page boundary); incremental passes always finish.
+  410 / SyncStateNotFound → that folder is listed again, and rows of it not listed become candidates.
+- **Removals**: `@removed` in folder F is a candidate only if the row is still filed in F (if the add in
+  the new folder came first, nothing happens). Rows of vanished folders are candidates too. At the end,
+  candidates go through `$batch` GET `me/messages/{id}` (same `$select`): 200 in a synced folder → stored
+  again (`moved`); 404 or in a non-synced folder → deleted (`removed_from_index` = rows really deleted);
+  anything else (unknown parentFolderId, error) → kept and counted as `unverified`. Raw counts in
+  `delta_events.removed`. **Unverified on the real account**: that `parentFolderId` uses the same id
+  format as the folder list (it is not covered by M1's check). If not, moved mail is still stored
+  correctly (the synced folder is the fallback) but `unverified` grows instead of `moved`: look at it.
+- Delta updates are merged into the stored row: a property missing from an update keeps its old value.
+- `headers.py`: `signals(h)` shared by Gmail and Outlook (first Authentication-Results wins).
+- `providers.OutlookProvider` is registered; `Account = Literal["gmail", "outlook"]`. `modify`,
+  `create_label`, `rename_label`, `sync_labels` raise a readable ValueError until M4 (base `Provider` too,
+  instead of NotImplementedError). Links: `linker()` functions take `(thread_id, labels, row=None)`;
+  Outlook returns the row's `web_link`.
+- The missing-labels warning of `save_rule`/`import_rules` skips accounts with no labels in the index
+  (Outlook before its first sync).
+- CLI: `sync outlook` (progress bar); `sync-loop` tags progress lines with `[account]` and syncs both.
+
+For M3/M4:
+- M4 undo of a move must use `messages.folder_id` (record it per message in `actions.changes` before
+  moving). `allowed_system_labels` for Outlook is `INBOX`, `UNREAD`, `IMPORTANT`.
+- `run_rules`/`sender_stats`/`digest` with `account="outlook"` were not reviewed (M3). `preview_action`
+  works; `apply_action` refuses.
+- Optional M3 signals: `compauth` and SCL headers are not stored yet.
 
 ---
 

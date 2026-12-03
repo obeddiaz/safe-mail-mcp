@@ -10,14 +10,15 @@ reference), so tests can replace them with monkeypatch.
 """
 
 import os
+import sys
 from datetime import datetime
 from typing import Literal
 from urllib.parse import quote
 
-from . import gmail, store
+from . import gmail, outlook, store
 
-# Accounts a tool can be asked about. Outlook is added here when its sync exists (M2).
-Account = Literal["gmail"]
+# Accounts a tool can be asked about.
+Account = Literal["gmail", "outlook"]
 
 # Where each indexed message counts in index_status: first matching folder wins, so the parts add up.
 FOLDER_SQL = """CASE
@@ -27,6 +28,36 @@ FOLDER_SQL = """CASE
     WHEN instr(labels, ',SENT,')>0 THEN 'sent'
     WHEN instr(labels, ',INBOX,')>0 THEN 'inbox'
     ELSE 'archived' END"""
+
+# Outlook splits "archived" into the Archive folder, custom folders and the other well-known folders.
+OUTLOOK_FOLDER_SQL = """CASE
+    WHEN instr(labels, ',SPAM,')>0 THEN 'spam'
+    WHEN instr(labels, ',TRASH,')>0 THEN 'trash'
+    WHEN instr(labels, ',DRAFT,')>0 THEN 'drafts'
+    WHEN instr(labels, ',SENT,')>0 THEN 'sent'
+    WHEN instr(labels, ',INBOX,')>0 THEN 'inbox'
+    WHEN instr(labels, ',ARCHIVE,')>0 THEN 'archive'
+    WHEN instr(labels, ',Folder:')>0 THEN 'custom_folders'
+    ELSE 'other' END"""
+
+
+def _common_status(con, account: str, folder_sql: str, folder_keys: tuple[str, ...]) -> dict:
+    one = lambda q: con.execute(q, (account,)).fetchone()[0]
+    folders = {k: 0 for k in folder_keys}
+    for folder, n in con.execute(f"SELECT {folder_sql} f, COUNT(*) FROM messages WHERE account=? GROUP BY f", (account,)):
+        folders[folder] = n
+    return {
+        "indexed": sum(folders.values()),
+        "by_folder": folders,
+        "in_inbox": one("SELECT COUNT(*) FROM messages WHERE account=? AND instr(labels, ',INBOX,')>0"),
+        "unread": one("SELECT COUNT(*) FROM messages WHERE account=? AND instr(labels, ',UNREAD,')>0 "
+                      "AND instr(labels, ',SPAM,')=0 AND instr(labels, ',TRASH,')=0"),
+        "distinct_domains": one("SELECT COUNT(DISTINCT from_domain) FROM messages WHERE account=?"),
+    }
+
+
+def _when(ts) -> str | None:
+    return datetime.fromtimestamp(int(ts)).isoformat() if ts else None
 
 
 class Provider:
@@ -61,25 +92,29 @@ class Provider:
     def is_user_label(self, label_id: str) -> bool:
         return bool(self.user_label_prefix) and label_id.startswith(self.user_label_prefix)
 
+    def _unsupported(self, what: str):
+        raise ValueError(f"{self.display} cannot {what} yet.")
+
     def modify(self, client, ids: list[str], add: list[str], remove: list[str]) -> None:
-        raise NotImplementedError
+        self._unsupported("change messages")
 
     def sync_labels(self, client, con) -> None:
-        raise NotImplementedError
+        self._unsupported("refresh its labels")
 
     def create_label(self, client, name: str) -> None:
-        raise NotImplementedError
+        self._unsupported("create labels")
 
     def rename_label(self, client, label_id: str, name: str) -> None:
-        raise NotImplementedError
+        self._unsupported("rename labels")
 
     # ---- links
     def link(self, con, thread_id: str, labels) -> str:
         raise NotImplementedError
 
     def linker(self, con):
-        """A link(thread_id, labels) function that reads per-account settings once."""
-        return lambda thread_id, labels: self.link(con, thread_id, labels)
+        """A link(thread_id, labels, row=None) function that reads per-account settings once.
+        `row` is the index row, for providers that store a link per message."""
+        return lambda thread_id, labels, row=None: self.link(con, thread_id, labels)
 
 
 # ---------------------------------------------------------------- Gmail
@@ -117,23 +152,13 @@ class GmailProvider(Provider):
         return store.get_state(con, "gmail.full_done") == "1"
 
     def status(self, con) -> dict:
-        a = self.account
-        one = lambda q: con.execute(q, (a,)).fetchone()[0]
-        last = store.get_state(con, "gmail.last_sync")
-        folders = {k: 0 for k in ("inbox", "archived", "sent", "drafts", "trash", "spam")}
-        for folder, n in con.execute(f"SELECT {FOLDER_SQL} f, COUNT(*) FROM messages WHERE account=? GROUP BY f", (a,)):
-            folders[folder] = n
-        return {
-            "indexed": sum(folders.values()),
-            "by_folder": folders,
-            "in_inbox": one("SELECT COUNT(*) FROM messages WHERE account=? AND instr(labels, ',INBOX,')>0"),
-            "unread": one("SELECT COUNT(*) FROM messages WHERE account=? AND instr(labels, ',UNREAD,')>0 "
-                          "AND instr(labels, ',SPAM,')=0 AND instr(labels, ',TRASH,')=0"),
-            "distinct_domains": one("SELECT COUNT(DISTINCT from_domain) FROM messages WHERE account=?"),
-            "full_sync_done": self.full_sync_done(con),
-            "spam_and_trash_indexed": store.get_state(con, "gmail.spam_trash_indexed") == "1",
-            "last_sync": datetime.fromtimestamp(int(last)).isoformat() if last else None,
-        }
+        out = _common_status(con, self.account, FOLDER_SQL, ("inbox", "archived", "sent", "drafts", "trash", "spam"))
+        out.update(
+            full_sync_done=self.full_sync_done(con),
+            spam_and_trash_indexed=store.get_state(con, "gmail.spam_trash_indexed") == "1",
+            last_sync=_when(store.get_state(con, "gmail.last_sync")),
+        )
+        return out
 
     def remote_search_ids(self, client, con, q: str) -> set[str]:
         """Gmail search (it also looks in bodies, but returns ids only); fetches metadata of unknown ones."""
@@ -161,7 +186,7 @@ class GmailProvider(Provider):
 
     def linker(self, con):
         acct = gmail_account(con)
-        return lambda thread_id, labels: gmail_link(acct, thread_id, labels)
+        return lambda thread_id, labels, row=None: gmail_link(acct, thread_id, labels)
 
     # ---- Gmail filters (the provider's server-side rules)
     def has_filter_scope(self) -> bool:
@@ -177,9 +202,65 @@ class GmailProvider(Provider):
         gmail.delete_filter(client, filter_id)
 
 
+# ---------------------------------------------------------------- Outlook
+
+def _row_link(row) -> str:
+    try:
+        return (row["web_link"] if row is not None else None) or ""
+    except (IndexError, KeyError):
+        return ""
+
+
+class OutlookProvider(Provider):
+    """Outlook.com through Microsoft Graph. Labels are folders (`Folder:<id>`); see outlook.py.
+    Changes (moves, read state, importance) arrive in M4: until then they are refused with a clear error."""
+
+    account = outlook.ACCOUNT
+    display = "Outlook"
+    user_label_prefix = outlook.FOLDER_PREFIX
+    categories: dict[str, str] = {}
+    allowed_system_labels = frozenset({"INBOX", "UNREAD", "IMPORTANT"})
+
+    def client(self):
+        from . import graph, outlook_auth
+        outlook_auth.access_token()   # fail early with the sign-in hint
+        return graph.GraphClient(outlook_auth.access_token, log=lambda m: print(m, file=sys.stderr, flush=True))
+
+    def sync(self, client, con, max_fetch: int, progress=None) -> dict:
+        return outlook.sync(client, con, max_fetch=max_fetch, progress=progress)
+
+    def full_sync_done(self, con) -> bool:
+        return outlook.full_sync_done(con)
+
+    def status(self, con) -> dict:
+        out = _common_status(con, self.account, OUTLOOK_FOLDER_SQL,
+                             ("inbox", "archive", "custom_folders", "sent", "drafts", "trash", "spam", "other"))
+        folders = store.loads(store.get_state(con, "outlook.folders") or "{}")
+        delta = store.loads(store.get_state(con, "outlook.delta") or "{}")
+        total = store.get_state(con, "outlook.mailbox_total")
+        out.update(
+            mailbox_total=int(total) if total else None,
+            folders_tracked=len(folders),
+            folders_pending_initial_pass=sum(1 for f in folders if "delta" not in delta.get(f, {})),
+            full_sync_done=self.full_sync_done(con),
+            last_sync=_when(store.get_state(con, "outlook.last_sync")),
+        )
+        return out
+
+    def link(self, con, thread_id: str, labels) -> str:
+        return ""
+
+    def linker(self, con):
+        return lambda thread_id, labels, row=None: _row_link(row)
+
+    def _unsupported(self, what: str):
+        raise ValueError(f"Outlook cannot {what} yet: changes to the Outlook mailbox arrive in a later version "
+                         "(milestone M4). Reading (index_status, search, list_labels) works.")
+
+
 # ---------------------------------------------------------------- registry
 
-PROVIDERS: dict[str, Provider] = {"gmail": GmailProvider()}
+PROVIDERS: dict[str, Provider] = {"gmail": GmailProvider(), "outlook": OutlookProvider()}
 
 
 def get(account: str | None) -> Provider:

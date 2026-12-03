@@ -52,7 +52,7 @@ _where = query.where
 
 
 # Which mailbox a tool works on. Every tool defaults to Gmail, so calls without it behave as before.
-AccountArg = Annotated[providers.Account, Field(description="Mailbox to use (default 'gmail').")]
+AccountArg = Annotated[providers.Account, Field(description="Mailbox to use: 'gmail' (default) or 'outlook'.")]
 
 _gmail_account = providers.gmail_account
 gmail_link = providers.gmail_link
@@ -77,7 +77,7 @@ def _row_out(r, by_id, link) -> dict:
     return {
         "id": r["id"],
         "thread_id": thread,
-        "url": link(thread, lbls),
+        "url": link(thread, lbls, r),
         "date": datetime.fromtimestamp(r["date"]).strftime("%Y-%m-%d %H:%M"),
         "from": f'{r["from_name"]} <{r["from_addr"]}>' if r["from_name"] else r["from_addr"],
         "subject": r["subject"],
@@ -183,16 +183,19 @@ _FOLDER_SQL = providers.FOLDER_SQL
 
 
 def index_status(account: AccountArg | None = None) -> dict:
-    """Resumen del índice local: total y desglose por carpeta (inbox, archived, sent, drafts, trash, spam),
-    no leídos, última sincronización. Spam y Papelera están indexados pero las búsquedas los excluyen
-    salvo que se pidan con in_spam / in_trash. Sin account: todas las cuentas configuradas."""
+    """Local index summary per account: total, by_folder breakdown, unread, last sync, full_sync_done.
+    Gmail folders: inbox, archived, sent, drafts, trash, spam. Outlook folders: inbox, archive,
+    custom_folders, sent, drafts, trash (Deleted Items), spam (Junk Email), other; mailbox_total is what
+    Outlook reports, to compare with indexed. Spam/Junk and Trash/Deleted Items are indexed but searches
+    leave them out unless asked with in_spam / in_trash. Without account: every account."""
     con = store.connect()
     wanted = [_provider(account)] if account else list(providers.PROVIDERS.values())
     return {p.account: p.status(con) for p in wanted}
 
 
 def list_labels(account: AccountArg = "gmail") -> dict:
-    """Etiquetas de Gmail con cuántos mensajes indexados tiene cada una."""
+    """Labels of the account with how many indexed messages each has. In Outlook the user labels are
+    the folders (ids Folder:...), categories are Cat:<name>, FOCUSED marks Focused Inbox mail."""
     con = store.connect()
     a = _provider(account).account
     by_id, _ = _label_maps(con, a)
@@ -241,7 +244,8 @@ def create_labels(names: list[str], account: AccountArg = "gmail") -> dict:
 
 def search(filters: Filters | None = None, include_sent: bool = False, limit: int = 50, offset: int = 0,
            account: AccountArg = "gmail") -> dict:
-    """Busca mensajes en el índice local (y en Gmail si usas filters.gmail_query). Devuelve solo metadatos."""
+    """Searches the local index (and Gmail itself with filters.gmail_query, Gmail only). Metadata only;
+    url opens the message (Gmail thread, or the Outlook web link)."""
     con = store.connect()
     prov = _provider(account)
     where, params = _where(con, filters, include_sent, account=prov.account)
@@ -520,6 +524,8 @@ def _missing_labels_text(con, rule_list, sort: bool = True) -> str:
     """'Labels [...] do not exist yet' per account the rules run on ('' if none is missing)."""
     parts = []
     for a in providers.PROVIDERS:
+        if a != gmail.ACCOUNT and not con.execute("SELECT 1 FROM labels WHERE account=? LIMIT 1", (a,)).fetchone():
+            continue  # an account that never synced has no labels yet: nothing useful to warn about
         found = [m for r in rule_list if rules.applies_to(r, a) for m in rules.missing_labels(con, r, a)]
         if found:
             found = sorted(set(found)) if sort else list(dict.fromkeys(found))

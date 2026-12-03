@@ -14,7 +14,6 @@ de verdad (vaciar Papelera/Spam, o a los 30 días).
 import fcntl
 import os
 import random
-import re
 import sys
 import time
 from collections import deque
@@ -27,7 +26,7 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from . import store
+from . import headers, store
 from .errors import AuthRequired, SyncBusy  # noqa: F401 - re-exported as gmail.AuthRequired / gmail.SyncBusy
 from .config import CONFIG_DIR, GMAIL_SCOPES, GOOGLE_CREDENTIALS, GOOGLE_TOKEN, SCOPE_SETTINGS, ensure_dir
 from .sanitize import clean, decode_mime
@@ -139,9 +138,6 @@ def execute(req, tries: int = 10):
 
 # ---------------------------------------------------------------- parse
 
-_AUTH_RE = re.compile(r"\b(spf|dkim|dmarc)=([a-z]+)", re.I)
-
-
 def parse_message(msg: dict) -> dict:
     h: dict[str, list[str]] = {}
     for hdr in msg.get("payload", {}).get("headers", []):
@@ -159,12 +155,6 @@ def parse_message(msg: dict) -> dict:
         for _, a in getaddresses([decode_mime(v) for v in h.get("to", []) + h.get("cc", [])])
         if a
     ]
-    # El primer Authentication-Results lo agrega Gmail (los de abajo podrían ser falsificados).
-    auth: dict[str, str] = {}
-    for mech, res in _AUTH_RE.findall(first("authentication-results")):
-        auth.setdefault(mech.lower(), res.lower())
-    prec = first("precedence").strip().lower()
-    autosub = first("auto-submitted").strip().lower()
     labels = msg.get("labelIds", [])
     return dict(
         account=ACCOUNT,
@@ -179,12 +169,8 @@ def parse_message(msg: dict) -> dict:
         subject=clean(first("subject"), 200),
         labels="," + ",".join(labels) + ",",
         size=int(msg.get("sizeEstimate", 0)),
-        list_unsubscribe=int(bool(first("list-unsubscribe"))),
-        list_id=clean(first("list-id"), 150),
-        bulk=int(prec in ("bulk", "list", "junk") or autosub not in ("", "no")),
-        spf=auth.get("spf", ""),
-        dkim=auth.get("dkim", ""),
-        dmarc=auth.get("dmarc", ""),
+        # The first Authentication-Results is Gmail's own (the ones below could be forged).
+        **headers.signals(h),
     )
 
 

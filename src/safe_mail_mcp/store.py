@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS actions(
 COLUMNS = [
     "account", "id", "thread_id", "date", "from_name", "from_addr", "from_domain",
     "reply_to", "to_addrs", "subject", "labels", "size", "list_unsubscribe",
-    "list_id", "bulk", "spf", "dkim", "dmarc",
+    "list_id", "bulk", "spf", "dkim", "dmarc", "web_link", "folder_id",
 ]
 
 
@@ -89,6 +89,10 @@ MIGRATIONS = [
     # indexed_at: when this server first stored the message; run_rules(since='last_sync') uses it,
     # so mail that arrives late with an old date is still caught. NULL for rows from before this column.
     ("messages", "indexed_at", "INTEGER"),
+    # Outlook: the message's webLink (its ItemID is not the immutable id, so it is stored, not built)
+    # and the folder it is in (moves are tracked by it; undo of a move in M4 needs it). NULL for Gmail.
+    ("messages", "web_link", "TEXT"),
+    ("messages", "folder_id", "TEXT"),
 ]
 
 
@@ -119,7 +123,7 @@ def upsert_message(con, row: dict):
         f"INSERT OR REPLACE INTO messages({','.join(COLUMNS)}, indexed_at) "
         f"VALUES({','.join('?' * len(COLUMNS))}, COALESCE("
         "(SELECT indexed_at FROM messages WHERE account=? AND id=?), ?))",
-        [*(row[c] for c in COLUMNS), row["account"], row["id"], row.get("indexed_at") or int(time.time())],
+        [*(row.get(c) for c in COLUMNS), row["account"], row["id"], row.get("indexed_at") or int(time.time())],
     )
 
 

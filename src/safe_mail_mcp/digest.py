@@ -59,7 +59,7 @@ def build(con, prov: providers.Provider, since: str, labels: list[str], per_labe
     sections, total = [], 0
     for lid, name in wanted:
         rows = con.execute(
-            """SELECT m.id, m.thread_id, m.date, m.from_name, m.from_addr, m.subject, m.labels
+            """SELECT m.id, m.thread_id, m.date, m.from_name, m.from_addr, m.subject, m.labels, m.web_link
                FROM messages m
                WHERE m.account=? AND instr(m.labels, ?)>0
                  AND instr(m.labels, ',SPAM,')=0 AND instr(m.labels, ',TRASH,')=0
@@ -102,4 +102,4 @@ def _line(r, link) -> str:
     who = clean(r["from_name"], 40) or r["from_addr"]
     unread = "● " if "UNREAD" in lbls else ""
     when = datetime.fromtimestamp(r["date"]).strftime("%m-%d %H:%M")
-    return f"{unread}{when} | {who} <{r['from_addr']}> | {clean(r['subject'], 90)} | {link(r['thread_id'] or r['id'], lbls)}"
+    return f"{unread}{when} | {who} <{r['from_addr']}> | {clean(r['subject'], 90)} | {link(r['thread_id'] or r['id'], lbls, r)}"

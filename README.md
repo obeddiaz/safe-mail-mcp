@@ -2,7 +2,7 @@
 
 Metadata-only MCP server for organizing Gmail with Claude: rules, labels, Gmail filters and cleanup.
 Every change is previewed, confirmed and undoable. It never reads message bodies and never sends mail.
-(Outlook support is planned.)
+Outlook (outlook.com) is being added: its mailbox is indexed and searchable; changes come later.
 
 It is a personal tool: one person runs it against their own mailbox, either locally (stdio) or on a
 small home server (Raspberry Pi) reachable from claude.ai over HTTPS with OAuth.
@@ -40,18 +40,24 @@ Gmail API ──(metadata only)──▶ local SQLite index ◀── MCP tools 
 
 ## Tools
 
-**Accounts.** The tools that work on one mailbox take `account` (today only `"gmail"`, the default,
-so calls without it behave as always). `index_status()` without `account` covers every account;
+**Accounts.** The tools that work on one mailbox take `account`: `"gmail"` (the default, so calls
+without it behave as always) or `"outlook"`. `index_status()` without `account` covers every account;
 `list_actions(account)` can filter by account. `apply_action` and `undo_action` take the account from
 the plan or action. Each provider (`providers.py`) writes the same system label ids (`INBOX`, `UNREAD`,
 `SENT`, `DRAFT`, `SPAM`, `TRASH`, `IMPORTANT`) into the index, so filters, rules and the digest are shared.
-Outlook is being added as a second provider (see [`docs/outlook-plan.md`](docs/outlook-plan.md)).
+Outlook is the second provider (plan: [`docs/outlook-plan.md`](docs/outlook-plan.md)). Reading works
+(`index_status`, `search`, `list_labels`); tools that change the Outlook mailbox refuse with a clear
+error until changes are implemented. In Outlook a label is a **folder**: custom folders are the user
+labels (ids `Folder:<id>`, names are the folder path like `Parent/Child`), Inbox/Sent Items/Drafts/Junk
+Email/Deleted Items map to `INBOX`/`SENT`/`DRAFT`/`SPAM`/`TRASH` (sub-folders of Junk and Deleted Items
+carry `SPAM`/`TRASH` too), Archive is `ARCHIVE`; unread is `UNREAD`, high importance `IMPORTANT`,
+categories `Cat:<name>`, Focused Inbox `FOCUSED`. Search links are each message's Outlook web link.
 
 ### Reading
 
 | Tool | What it does |
 |---|---|
-| `index_status()` | Totals by folder (inbox, archived, sent, drafts, trash, spam), unread, last sync. |
+| `index_status()` | Totals by folder (Gmail: inbox, archived, sent, drafts, trash, spam; Outlook: inbox, archive, custom_folders, sent, drafts, trash, spam, other, plus `mailbox_total` to compare), unread, last sync. |
 | `list_labels()` | Labels with message, unread and in-inbox counts. |
 | `search(filters, include_sent, limit, offset)` | Messages matching filters (metadata only), each with its `thread_id` and a `url` that opens the conversation in Gmail web. |
 | `sender_stats(group_by, filters, …)` | Groups by sender or domain with signals: newsletter %, bulk %, auth failures, Gmail category, how often you wrote to them, sample subjects. |
@@ -171,8 +177,8 @@ index such as `1`); by default links use the mailbox address learnt at sync time
 | `safe-mail-mcp auth gmail` | Always opens Google's consent page and saves a new token; prints the granted permissions. |
 | `safe-mail-mcp auth outlook` | Outlook sign-in with a device code: prints a URL and a code to enter on any device (works inside `docker compose exec`). Needs `OUTLOOK_CLIENT_ID`. |
 | `safe-mail-mcp outlook-check` | Read-only checks of the Outlook account for the Outlook plan; prints counts, field names and formats only (no subjects, senders or folder names). |
-| `safe-mail-mcp sync gmail` | Full or incremental sync with a progress bar. |
-| `safe-mail-mcp sync-loop --interval 900` | Periodic sync (for the server). |
+| `safe-mail-mcp sync gmail\|outlook` | Full or incremental sync with a progress bar (Ctrl+C is safe; it resumes). |
+| `safe-mail-mcp sync-loop --interval 900` | Periodic sync of every account (for the server); one failing account does not stop the others. |
 | `safe-mail-mcp status` | `index_status` as JSON. |
 | `safe-mail-mcp rules list\|export\|import FILE` | Saved rules (never touches Gmail). |
 | `safe-mail-mcp serve [--http]` | Run the MCP server. |
@@ -185,18 +191,20 @@ index such as `1`); by default links use the mailbox address learnt at sync time
 uv run pytest
 ```
 
-Tests use an in-memory fake Gmail and a temporary data directory; they never reach Google or your
-real index.
+Tests use an in-memory fake Gmail, an in-memory fake Graph mailbox (`tests/fake_graph.py`) and a
+temporary data directory; they never reach Google, Microsoft or your real index.
 
 | Module | Role |
 |---|---|
 | `server.py` | MCP tools, plans, apply/undo |
-| `providers.py` | Provider interface and registry (`account` → provider); Gmail provider, Gmail links |
+| `providers.py` | Provider interface and registry (`account` → provider); Gmail and Outlook providers, links, `index_status` blocks |
 | `gmail.py` | Gmail API: auth, metadata fetch, sync, label and filter calls |
 | `errors.py` | Errors shared by providers (`AuthRequired`, `SyncBusy`) |
 | `outlook_auth.py` | Outlook sign-in: MSAL public client, device code, token cache (0600) in the data dir |
 | `graph.py` | Microsoft Graph client: forced `$select` without content fields, immutable ids, throttling, `$batch` |
 | `outlook_check.py` | Read-only checks behind `outlook-check` |
+| `outlook.py` | Outlook sync: folder tree, per-folder delta queries, mapping to the index, removals verified with Graph |
+| `headers.py` | Header signals shared by providers (List-Unsubscribe, List-Id, bulk, SPF/DKIM/DMARC) |
 | `digest.py` | Digest of new mail in key labels |
 | `store.py` | SQLite schema, migrations, helpers |
 | `query.py` | Filters → SQL, subject presets |

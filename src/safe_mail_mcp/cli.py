@@ -56,17 +56,20 @@ def _sync_loop(interval: int) -> None:
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
 
     last = {"n": -1}
+    tag_now = {"t": ""}
 
     def progress(stage, done, total):
         # Una línea cada 500 mensajes, para seguir el avance con `docker compose logs -f`
         if total and (done // 500 != last["n"] or done == total):
             last["n"] = done // 500
-            log(f"{stage}: {done:,}/{total:,} ({done / total:.0%})")
+            log(f"{tag_now['t']}{stage}: {done:,}/{total:,} ({done / total:.0%})")
 
     several = len(providers.PROVIDERS) > 1
     while True:
         for prov in providers.PROVIDERS.values():
             tag = f"[{prov.account}] " if several else ""
+            last["n"] = -1  # progress lines start again for each account
+            tag_now["t"] = tag
             try:
                 con = store.connect()
                 res = prov.sync(prov.client(), con, max_fetch=10**9, progress=progress)
@@ -104,7 +107,8 @@ def main() -> None:
     sub.add_parser("auth", help="Sign in (Gmail opens the browser; Outlook prints a code to enter on any device)"
                    ).add_argument("provider", choices=["gmail", "outlook"])
     sub.add_parser("outlook-check", help="Read-only checks of the Outlook account (counts and formats only)")
-    sub.add_parser("sync", help="Sincronización completa con progreso").add_argument("provider", choices=["gmail"])
+    sub.add_parser("sync", help="Full sync with progress (Ctrl+C is safe: it resumes)").add_argument(
+        "provider", choices=["gmail", "outlook"])
     sub.add_parser("status", help="Estado del índice local")
     rl = sub.add_parser("rules", help="Saved rules: list, export to JSON, import from JSON (never touches Gmail)")
     rl.add_argument("action", choices=["list", "export", "import"])
@@ -122,6 +126,25 @@ def main() -> None:
         else:
             from .server import mcp
             mcp.run()
+        return
+
+    if args.cmd == "sync" and args.provider == "outlook":
+        from . import providers, store
+        from .errors import AuthRequired, SyncBusy
+        prov = providers.get("outlook")
+        bar = ProgressBar()
+        try:
+            res = prov.sync(prov.client(), store.connect(), max_fetch=10**9, progress=bar)
+        except (AuthRequired, SyncBusy) as e:
+            bar.finish()
+            print(f"✘ {e}", file=sys.stderr)
+            sys.exit(1)
+        except KeyboardInterrupt:
+            bar.finish()
+            print("Interrupted. What was downloaded is saved; run it again to continue.", file=sys.stderr)
+            sys.exit(130)
+        bar.finish()
+        print(json.dumps(res, ensure_ascii=False))
         return
 
     if args.cmd == "outlook-check" or (args.cmd == "auth" and args.provider == "outlook"):

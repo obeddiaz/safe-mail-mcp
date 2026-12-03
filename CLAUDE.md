@@ -5,7 +5,7 @@ Guidance for Claude Code sessions in this repo. Read it fully before changing an
 ## What this is
 
 `safe-mail-mcp`: a personal, metadata-only MCP server that organizes the owner's mailbox with
-Claude. Gmail works today; Outlook is being added (see `docs/outlook-plan.md`). It runs on the
+Claude. Gmail works today; Outlook is indexed and searchable, changes still to come (see `docs/outlook-plan.md`). It runs on the
 owner's Raspberry Pi behind Nginx Proxy Manager at `https://mcp-obedcloud.duckdns.org/mcp`,
 protected by Pocket ID (OIDC, passkeys). `README.md` documents every tool.
 
@@ -41,6 +41,8 @@ descriptions are in English; the deployment guides (`deploy/pi/*.md`) and sessio
 | `src/safe_mail_mcp/errors.py` | `AuthRequired`, `SyncBusy` shared by providers (`gmail.AuthRequired` is the same class) |
 | `src/safe_mail_mcp/outlook_auth.py` | Outlook sign-in (MSAL public client, consumers authority, device code); cache `outlook_token_cache.json` 0600 in the data dir; `OUTLOOK_CLIENT_ID` env |
 | `src/safe_mail_mcp/graph.py` | Graph client: `check_request` refuses message requests without `$select` or with body/bodyPreview/uniqueBody/attachments/`$expand`/`$value`; always `Prefer: IdType="ImmutableId"`; 429/503/504 retry; `$batch` ≤20. Reads only so far |
+| `src/safe_mail_mcp/outlook.py` | Outlook sync: folders → labels, per-folder delta (`outlook.delta` state, resumable), removals verified with Graph before deleting (moves never delete) |
+| `src/safe_mail_mcp/headers.py` | Header signals (List-Unsubscribe, List-Id, bulk, spf/dkim/dmarc) shared by Gmail and Outlook |
 | `src/safe_mail_mcp/outlook_check.py` | `safe-mail-mcp outlook-check`: read-only report (counts/formats only) |
 | `src/safe_mail_mcp/gmail.py` | Gmail API: auth (token loaded with its own scopes; `authorize()` always opens consent), metadata fetch with adaptive rate, full + incremental (history) sync, label/filter calls |
 | `src/safe_mail_mcp/store.py` | SQLite schema, additive migrations (`MIGRATIONS`), `regexp` SQL function |
@@ -51,7 +53,7 @@ descriptions are in English; the deployment guides (`deploy/pi/*.md`) and sessio
 | `src/safe_mail_mcp/remote.py` | HTTP transport, JWT verification, public `/` and `/privacy` pages |
 | `src/safe_mail_mcp/site/` | Public pages (English). Keep the privacy policy accurate to what the code does |
 | `src/safe_mail_mcp/cli.py` | `safe-mail-mcp auth|sync|sync-loop|status|rules|serve` (`email-mcp` is an alias) |
-| `tests/` | pytest; `fake_gmail.py` is an in-memory Gmail; `conftest.py` points the data dir at a temp folder |
+| `tests/` | pytest; `fake_gmail.py` is an in-memory Gmail, `fake_graph.py` an in-memory Graph mailbox; `conftest.py` points the data dir at a temp folder |
 | `deploy/pi/` | Docker Compose + guides for the Pi (Spanish) |
 | `docs/` | Session logs and plans |
 
@@ -63,6 +65,9 @@ Key data model facts:
   `accounts` scope in the rule (label names resolve per account). Provider state keys are `gmail.*`;
   per-account settings go through `providers.account_key`: Gmail keeps `rules.cursor`, `rules.auto_preview`,
   `digest.*`, other accounts get `<account>.rules.cursor` etc.
+- Outlook rows also have `folder_id` (the one folder a message is in) and `web_link` (NULL for Gmail).
+  Outlook state keys: `outlook.folders`, `outlook.delta`, `outlook.full_done`, `outlook.mailbox_total`,
+  `outlook.last_sync`.
 - Every provider writes the canonical system label ids (`INBOX`, `UNREAD`, `SENT`, ...) into the index.
   Tools take `account` (default `"gmail"`); plans/actions carry their account, so apply/undo pick the provider.
 - Providers call their API module at call time (`gmail.sync(...)`), because tests monkeypatch those functions.
@@ -80,8 +85,10 @@ Key data model facts:
   `sqlite3 ~/.config/email-mcp/index.sqlite3 ".backup '<scratch>/index.sqlite3'"`, run with
   `EMAIL_MCP_HOME=<scratch>`, and delete the copy afterwards. The PC index is stale; the Pi is the main copy.
 - Schema changes are additive (`MIGRATIONS` in `store.py`); the Pi migrates on start.
-- Commit after each finished step with a descriptive message (and the attribution lines from the
-  system reminder). Do not push: the owner pushes.
+- **Do not commit** at the end of a task or step: leave the changes uncommitted so the owner can review
+  them. Commit only when the owner asks (descriptive message + the attribution lines from the system
+  reminder). Never push: the owner pushes. Where a plan prompt says "commit", read it as "leave ready
+  for review".
 - Record each session's changes in `docs/` (Spanish), and keep `README.md` in sync with the tools.
 - Claude.ai caches a connector's tool list per conversation: new tools appear in new conversations.
 
