@@ -87,8 +87,20 @@ a ambos correos o solo a uno:
   - Cada mensaje trae un único Authentication-Results de Microsoft (spf, dkim, dmarc, compauth).
 - Se corrigió la tabla de equivalencias Gmail → Outlook.
 
+### Decisión: en Outlook las etiquetas son carpetas
+
+El dueño organiza Outlook con carpetas, así que en Outlook una "etiqueta" es una carpeta:
+
+- Una regla que etiqueta **mueve** el mensaje a esa carpeta (y con eso sale de la bandeja de entrada).
+- Como un mensaje solo puede estar en una carpeta, una regla puede tener como máximo una etiqueta-carpeta en
+  Outlook, y si varias reglas coinciden manda la de mayor prioridad.
+- Deshacer devuelve cada mensaje a la carpeta donde estaba.
+- Renombrar una etiqueta renombra la carpeta; fusionar mueve todos los mensajes de una carpeta a otra (la
+  vieja queda vacía, nunca se borra).
+- No se usan categorías para las reglas.
+
+Detalle en el plan, tabla Decisions.
+
 ### Pendiente
 
-- Decidir antes de M3/M4: en Outlook el dueño organiza con carpetas; ¿una regla que "etiqueta" debe asignar
-  una categoría o mover a la carpeta con ese nombre?
 - En el Pi: poner `OUTLOOK_CLIENT_ID` en `.env` e iniciar sesión allí (o copiar la caché).

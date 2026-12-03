@@ -107,9 +107,8 @@ The whole check made 30 Graph requests in ~22 s, with no throttling.
 follow-ups; both are unused today). **Focused/Other** (`inferenceClassification`) is available and could
 play the role of Gmail categories (e.g. a pseudo-label); decide in M2.
 
-**Open question for the owner (before M3/M4)**: in Outlook the owner uses folders. Should a rule's
-`add_labels` in Outlook mean "assign category" (as planned; folders stay as they are), or "move to the folder
-with that name" (one folder per message, so only one such label per rule; undo moves back)?
+**Decided by the owner (after M1): Outlook labels are folders** (see "Outlook labels are folders" in
+Decisions). Categories are not used for rules.
 
 ---
 
@@ -124,6 +123,7 @@ with that name" (one folder per message, so only one such label per rule; undo m
 | Metadata only | Every Graph message request uses an explicit `$select`; never `body`, `bodyPreview`, `uniqueBody`, attachments. Graph returns `bodyPreview` by default without `$select`. |
 | Stable IDs | Always send `Prefer: IdType="ImmutableId"`; index and undo rely on IDs surviving moves. |
 | Still vetoed | No send, no delete, no move to Deleted Items/Junk, no category deletion, no unsubscribe. |
+| Outlook labels are folders (owner, after M1; implement in M2–M5) | In Outlook a "label" is a **folder**: custom folders are the user labels (index pseudo-labels `Folder:<id>`, `user_label_prefix = "Folder:"`, names in `labels` like Gmail's), well-known folders map to the system labels (Inbox → `INBOX`, Sent Items → `SENT`, Drafts → `DRAFT`, Junk → `SPAM`, Deleted Items → `TRASH`); Archive and any other folder mean "not in INBOX". A message is in exactly one folder, so: **adding a label = moving** to that folder (it also leaves the Inbox, so `archive` is implied); a rule may add **at most one** folder label in Outlook (more is a validation error for Outlook, or the rule is skipped there with the reason); with several matching rules the first one (priority) decides the folder; `remove_labels` of a folder = move back to the Inbox. `archive` alone = move to Archive. Undo moves each message back to the folder it was in (recorded per message). `create_labels` creates folders (`A/B` = sub-folder B of A; where top-level ones go is decided in M4); `rename_label` renames the folder (folders can be renamed, unlike categories); `merge_labels` moves every message from folder A to folder B and leaves A empty (never deleted). Read state and `mark_important` (`importance = high`) stay as message properties. Outlook inbox rules (M5) use `moveToFolder` instead of `assignCategories`. |
 | Shared rules and label renames (agreed after M0, implement in M3/M4) | When `rename_label` or `merge_labels` touches a label used by a **shared** rule (no `accounts`, or both accounts), the preview asks: apply to both mailboxes or only this one? **Both**: the label is renamed in both mailboxes in one plan (if the other mailbox has a label/category with that name; if not, only the rule changes) and the rule stays shared with the new name. **Only this one**: the original rule keeps the old name and becomes `accounts=[<other account>]`; a copy with the new name is created with `accounts=[<this account>]`, named e.g. `<rule> (outlook)` (rule names are unique; the preview proposes the name and the user can change it). `undo_action` reverts everything together: deletes the copy, restores the original's scope, renames the label back. Rules already limited to one account: no question. |
 
 ## Gmail → Outlook mapping
@@ -135,7 +135,7 @@ with that name" (one folder per message, so only one such label per rule; undo m
 | Archive | remove `INBOX` | move to the Archive folder (undo = move back to the folder it came from) |
 | `SENT` / `DRAFT` | labels | Sent Items / Drafts folders |
 | `SPAM` / `TRASH` | labels, indexed, excluded by default | Junk Email / Deleted Items folders, same treatment |
-| User labels | `Label_*` ids | categories (by display name); index ids like `Cat:<name>` |
+| User labels | `Label_*` ids | **custom folders** (owner's decision after M1); index ids `Folder:<id>`; adding one = moving the message there. Categories are not used |
 | `UNREAD` | label | `isRead = false` |
 | `IMPORTANT` | label | `importance = high` (recommended in M1; flags left to the user) |
 | Custom folders | n/a | pseudo-label per folder (e.g. `Folder:<id>`), so moves are visible. The owner has 58, used heavily (M1) |
