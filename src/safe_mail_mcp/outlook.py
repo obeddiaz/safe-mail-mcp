@@ -13,7 +13,8 @@ the "Inbox/" prefix so every name points at one folder. isRead=false -> UNREAD, 
 IMPORTANT, categories -> `Cat:<name>`, Focused Inbox -> FOCUSED.
 
 Changes (write_* functions): read state, importance, moving a message to a folder (never to Deleted
-Items or Junk Email), creating and renaming folders. Folders and messages are never deleted.
+Items or Junk Email), creating and renaming folders, creating inbox rules (and deleting one this server
+created, to undo it). Folders and messages are never deleted.
 
 Sync: one delta query per folder. The first pass of a folder lists everything (resumable page by page);
 later runs follow the stored deltaLink. A move shows up as "removed" in the old folder and "added" in
@@ -308,6 +309,29 @@ def write_messages(c: graph.GraphClient, ids: list[str], destination: str | None
         run([{"id": i, "method": "POST", "url": f"me/messages/{i}/move", "body": {"destinationId": destination}}
              for i in ids if i not in failed])
     return failed
+
+
+RULES_PATH = "me/mailFolders/inbox/messageRules"
+RULE_FIELDS = ["id", "displayName", "sequence", "isEnabled", "conditions", "exceptions", "actions"]
+
+
+def list_inbox_rules(c: graph.GraphClient) -> list[dict]:
+    out = []
+    for page in c.pages(RULES_PATH, select=RULE_FIELDS):
+        out += page.get("value", [])
+    return out
+
+
+def create_inbox_rule(c: graph.GraphClient, body: dict) -> str:
+    rid = c.write("POST", RULES_PATH, body).get("id")
+    if not rid:
+        raise graph.GraphError(500, "NoId", "Graph did not return the new rule's id.")
+    return rid
+
+
+def delete_inbox_rule(c: graph.GraphClient, rule_id: str) -> None:
+    """Only used to undo a rule this server created (the action records its id)."""
+    c.write("DELETE", f"{RULES_PATH}/{rule_id}", None)
 
 
 def set_folder(con, ids: list[str], folder_id: str) -> None:

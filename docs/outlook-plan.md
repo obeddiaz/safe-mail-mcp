@@ -19,8 +19,8 @@ principles and tools as Gmail. Written so each milestone can run in a fresh Clau
 | M1 Outlook login + Graph check | done | b318f50, b350955 | Sign-in works on the PC; check results in Handoff notes; mapping table corrected |
 | M2 Outlook sync, index_status, search | done (owner check on the Pi pending) | 40b739c | Tests green (256); first full sync on the Pi and `index_status(account="outlook")` still to check |
 | M3 sender_stats, rules preview, digest | done | c8de878 | Tests green (273); try the read-only calls in a new claude.ai conversation |
-| M4 Changes: folders, archive, read; apply/undo | done (owner's one-message test pending) | uncommitted, for review | Tests green (292); folders (not categories) per the owner's decision; shared-rule rename choice included |
-| M5 Outlook inbox rules from saved rules | todo | | |
+| M4 Changes: folders, archive, read; apply/undo | done (owner's one-message test pending) | bbe64b0 | Tests green (292); folders (not categories) per the owner's decision; shared-rule rename choice included |
+| M5 Outlook inbox rules from saved rules | done (owner's one-rule test pending) | uncommitted, for review | Tests green (311); moveToFolder instead of assignCategories (folders decision) |
 | M6 Deploy + docs | todo | | |
 
 ## Handoff notes
@@ -251,6 +251,46 @@ To check on the real account (first one-message test):
 For M5: rules convert to `messageRules` with `moveToFolder` (folder ids from `Folder:<id>`), never
 `delete`/`moveToFolder` Junk/Deleted Items; `graph.check_write` needs one more entry (POST/DELETE of a
 rule this server created — DELETE only for undo of its own rule, as Gmail filters do).
+
+### M5 (2026-12-03) — Outlook inbox rules
+
+The M5 prompt still says `assignCategories`; with the folders decision the actions are `moveToFolder`
+(the rule's one folder, or Archive when it archives), `markAsRead`, `markImportance` and
+`stopProcessingRules`. Categories are never assigned.
+
+What exists now:
+- `outlook_rules.py`: `convert(con, rule)` → `Conversion(body, blockers, notes)`; `convert_all`,
+  `report_item`, `describe`. Predicates used: `fromAddresses` (from_addr), `senderContains`
+  (`@domain` and `.domain` for from_domain; Outlook also matches the sender's name, noted),
+  `subjectContains` (subject_contains / subject_any / preset phrases), `headerContains`
+  (`List-Unsubscribe` for has_list_unsubscribe). A list inside one predicate is OR and predicates are
+  ANDed, so: one predicate of each kind (two subject conditions → blocker), `any_of` only when every
+  branch is the same single predicate (lists merged), `exclude` only when it is one kind of predicate.
+  Blockers: auth_fail, bulk, subject_regex, ids, unread, in_spam/in_trash, dates, labels, no_user_labels,
+  category, gmail_query, in_inbox=false, Cleanup/Suspicious targets, >1 folder, Junk/Deleted sub-folder
+  as target, disabled.
+- `sequence` = the saved rule's priority (1..2,000,000); `stopProcessingRules` = stop_processing;
+  `displayName` = `safe-mail-mcp: <rule>`.
+- **Security guard**: a rule that takes mail out of the Inbox (archive, or a folder other than Security /
+  Security/Codes) gets `exceptions.subjectContains` = the broad security/code words
+  (`gmail_filters.GUARD`). **How Outlook combines several exception predicates is not verified**, so if
+  such a rule has an exception of another kind (e.g. a sender) it does not convert; a subject exception is
+  merged into the guard's list. If the owner confirms that exceptions are OR'ed, this can be relaxed.
+- `graph.check_write`: POST `me/mailFolders/inbox/messageRules` (keys displayName, sequence, isEnabled,
+  conditions, exceptions, actions; actions only move/markAsRead/markImportance/stopProcessingRules, no
+  Deleted Items/Junk destination; predicates only the four above; conditions required) and DELETE
+  `me/mailFolders/inbox/messageRules/{id}` (nothing else may be deleted). The server deletes only the id an
+  action recorded.
+- Tools: `outlook_rules_report()` (read-only) and `create_outlook_rule(rule_id)` (preview, plan kind
+  `outlook_rule`, `meta.body`). apply refuses if an inbox rule with the same displayName or the same
+  conditions/exceptions/actions exists; the preview warns if this server already created one for the
+  rule. undo deletes that rule (404 = already gone, noted).
+- **Fix to M4 found here**: `GraphClient.write` sent `Prefer: return=minimal` for every write, so creating
+  a folder could have answered without its id. Now only message writes ask for it.
+
+To check on the real account (one-rule test): that Graph accepts the rule as built (especially
+`senderContains` with `@domain`, `moveToFolder` with the Archive folder's id, `sequence` values), and how
+it shows in Outlook web (Settings → Mail → Rules).
 
 ---
 

@@ -60,6 +60,7 @@ class FakeOutlook:
         self.fail: dict[str, tuple[int, str]] = {}   # message id -> (status, code) for its writes
         self.throttle_once: set[str] = set()
         self._new_ids = itertools.count(1)
+        self.rules: dict[str, dict] = {}      # inbox messageRules by id
         for wk, name in (("inbox", "Inbox"), ("sentitems", "Sent Items"), ("drafts", "Drafts"),
                          ("junkemail", "Junk Email"), ("deleteditems", "Deleted Items"), ("archive", "Archive"),
                          ("searchfolders", "Search Folders")):
@@ -131,7 +132,7 @@ class FakeOutlook:
                     status, body = self._write(req["method"], BASE + req["url"], req["body"])
                 out.append({"id": req["id"], "status": status, "body": body})
             return Resp(200, {"responses": out})
-        if method in ("PATCH", "POST"):
+        if method in ("PATCH", "POST", "DELETE"):
             status, body = self._write(method, url, json)
             return Resp(status, body)
         assert method == "GET", method
@@ -146,6 +147,13 @@ class FakeOutlook:
         path = parts.path[len(urlsplit(BASE).path) + 1:]
         seg = path.split("/")
         graph.check_write(method, path, body)   # the client must never send anything else
+        if "messageRules" in seg:
+            self.writes.append((method, path, body))
+            if method == "DELETE":
+                return (204, {}) if self.rules.pop(seg[-1], None) else (404, {"error": {"code": "ErrorItemNotFound"}})
+            rid = f"R-{next(self._new_ids)}"
+            self.rules[rid] = {"id": rid, **body}
+            return 201, dict(self.rules[rid])
         if seg[1] == "messages":
             q = parse_qs(parts.query)
             assert q.get("$select") == [graph.WRITE_SELECT], url
@@ -216,6 +224,8 @@ class FakeOutlook:
         if "/messages" in path and "$skiptoken" not in q and "$deltatoken" not in q:
             sel = {f.strip().lower() for f in q.get("$select", "").split(",") if f.strip()}
             assert sel and not sel & graph.FORBIDDEN_FIELDS, f"unsafe message request {url} {q}"
+        if path == "me/mailFolders/inbox/messageRules":
+            return 200, {"value": [dict(r) for r in self.rules.values()]}
         if path == "me/outlook/masterCategories":
             return 200, {"value": [{"displayName": n} for n in self.categories]}
         if path == "me/mailFolders":

@@ -46,7 +46,8 @@ without it behave as always) or `"outlook"`. `index_status()` without `account` 
 the plan or action. Each provider (`providers.py`) writes the same system label ids (`INBOX`, `UNREAD`,
 `SENT`, `DRAFT`, `SPAM`, `TRASH`, `IMPORTANT`) into the index, so filters, rules and the digest are shared.
 Outlook is the second provider (plan: [`docs/outlook-plan.md`](docs/outlook-plan.md)). Every tool
-except the Gmail-only ones (`gmail_sync`, `export_filters_xml`, `create_gmail_filter`) takes
+except the Gmail-only ones (`gmail_sync`, `export_filters_xml`, `create_gmail_filter`) and the
+Outlook-only ones (`outlook_rules_report`, `create_outlook_rule`) takes
 `account="outlook"`. Changes go through Microsoft Graph in `$batch` requests of at most 20; a message
 that fails is reported (`failed`) and left out of the action, so undo never touches it. In Outlook a label is a **folder**: custom folders are the user
 labels (ids `Folder:<id>`, names are the folder path like `Parent/Child`), Inbox/Sent Items/Drafts/Junk
@@ -128,6 +129,22 @@ Gmail filters only see mail when it arrives, only understand Gmail search, and h
 rules that depend on authentication results, List-Unsubscribe, regular expressions, dates, or the
 "wrote to them" guard cannot become filters; each filter leaves out what earlier overlapping rules
 take first; archiving filters never archive security/code subjects. `run_rules` covers the rest.
+
+### Outlook inbox rules
+
+| Tool | What it does |
+|---|---|
+| `outlook_rules_report()` | Which saved rules can become Outlook inbox rules, what each would do (order, conditions, exceptions, actions), and why the others cannot. |
+| `create_outlook_rule(rule_id)` | Preview of one Outlook inbox rule with a `plan_id`; `apply_action` creates it (never twice), `undo_action` removes that rule (and only that one). |
+
+Outlook rules run in order (`sequence` = the saved rule's priority) and can stop the ones after them,
+so priority carries over. They see mail when it arrives in the Inbox and only match substrings of the
+sender, subject and headers; inside one condition a list means "any of", and different conditions must
+all hold. So rules with authentication results, bulk, regular expressions, dates, labels, Gmail
+categories, `any_of` across different kinds of conditions, or the "wrote to them" guard cannot convert.
+Actions are only: move to the rule's folder (or Archive when it archives), mark read, mark important.
+A rule that takes mail out of the Inbox gets the security/code subject words as an exception; if it has
+another kind of exception too, it does not convert (the guard must stand on its own).
 
 ### Label management
 
@@ -222,6 +239,7 @@ temporary data directory; they never reach Google, Microsoft or your real index.
 | `query.py` | Filters → SQL, subject presets |
 | `rules.py` | Saved rules: storage, evaluation, guards, descriptions |
 | `gmail_filters.py` | Rules → Gmail search / filter XML |
+| `outlook_rules.py` | Rules → Outlook inbox rules (`messageRule`) |
 | `sanitize.py` | Cleaning third-party text |
 | `remote.py` | HTTP transport, JWT verification, public pages |
 | `cli.py` | Command line |

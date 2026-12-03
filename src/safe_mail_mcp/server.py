@@ -14,7 +14,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import digest as digest_mod
-from . import gmail, gmail_filters, graph, providers, query, rules, store
+from . import gmail, gmail_filters, graph, outlook, outlook_rules, providers, query, rules, store
 from .errors import AuthRequired, SyncBusy
 from .sanitize import clean
 
@@ -35,6 +35,8 @@ apply it with apply_action only after the user confirms. Prefer run_rules over a
 recurring sorting.
 Gmail filters: export_filters_xml (file to import in Gmail + which rules cannot be filters and why);
 create_gmail_filter is a preview with plan_id, applied with apply_action after confirmation, undone with undo_action.
+Outlook inbox rules: outlook_rules_report (which saved rules can become Outlook rules and why not);
+create_outlook_rule is a preview with plan_id, applied with apply_action after confirmation, undone with undo_action.
 Labels: rename_label and merge_labels are previews with plan_id too; both keep saved rules in step. Labels are never deleted.
 digest: compact list of new mail in Jobs/Recruiters, Security, Finance and Review since the last check (read-only);
 account="all" covers Gmail and Outlook together.
@@ -464,6 +466,8 @@ def apply_action(plan_id: str) -> dict:
         return _apply_filter_plan(svc, con, plan, prov)
     if plan["kind"] == "label_rename":
         return _apply_rename_plan(svc, con, plan, prov)
+    if plan["kind"] == "outlook_rule":
+        return _apply_outlook_rule_plan(svc, con, plan, prov)
     if plan["kind"] != "labels":
         raise ValueError(f"Unknown plan kind '{plan['kind']}'.")
     changes, touched, unchanged, failed = _apply_label_groups(svc, con, _plan_groups(plan), prov)
@@ -522,11 +526,13 @@ def list_actions(limit: int = 20, account: AccountArg | None = None) -> dict:
         a = r["account"] or "gmail"
         by_id = maps[a] if a in maps else maps.setdefault(a, _label_maps(con, a)[0])
         ch = store.loads(r["changes"])
-        if ch.get("kind") in ("gmail_filter", "label_rename"):
+        if ch.get("kind") in ("gmail_filter", "label_rename", "outlook_rule"):
             item = {"action_id": r["id"], "date": datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M"),
                     "description": r["description"], "undone": bool(r["undone"])}
             if ch["kind"] == "gmail_filter":
                 item["created_gmail_filter"] = ch["filter_id"]
+            elif ch["kind"] == "outlook_rule":
+                item["created_outlook_rule"] = ch["rule"]
             else:
                 item["renamed"] = {x["from"]: x["to"] for x in ch["renames"]}
             out.append(item)
@@ -558,6 +564,8 @@ def undo_action(action_id: int) -> dict:
         return _undo_filter(svc, con, action_id, ch, prov)
     if ch.get("kind") == "label_rename":
         return _undo_rename(svc, con, action_id, ch, prov)
+    if ch.get("kind") == "outlook_rule":
+        return _undo_outlook_rule(svc, con, action_id, ch)
     res = _undo_labels(svc, con, ch, prov)
     for oa, och in (ch.get("other") or {}).items():
         oprov = _provider(oa)
@@ -1196,6 +1204,83 @@ def _undo_filter(svc, con, action_id: int, ch: dict, prov: providers.Provider) -
             **({"note": "The filter had already been removed in Gmail."} if gone_already else {})}
 
 
+# ---------------------------------------------------------------- Outlook inbox rules
+
+OUTLOOK_RULE_NOTE = ("Outlook rules only act on mail that arrives in the Inbox after they are created; use "
+                     "run_rules(account='outlook') for mail already in the mailbox.")
+
+
+def outlook_rules_report() -> dict:
+    """Which saved rules can become Outlook inbox rules, what each would do (order, conditions,
+    exceptions, actions), and why the others cannot (e.g. auth_fail, regex, the 'wrote to them' guard).
+    Changes nothing."""
+    con = store.connect()
+    by_id, _ = _label_maps(con, outlook.ACCOUNT)
+    return {"rules": [outlook_rules.report_item(c, by_id) for c in outlook_rules.convert_all(con)],
+            "note": OUTLOOK_RULE_NOTE}
+
+
+def create_outlook_rule(rule_id: str) -> dict:
+    """PREVIEW of an Outlook inbox rule for one saved rule (by id or name): shows its order, conditions,
+    exceptions and actions and returns a plan_id. Nothing is created until apply_action(plan_id), ONLY
+    after the user confirms; undo_action removes that rule again (and only that one)."""
+    con = store.connect()
+    rule = rules.get(con, rule_id)
+    conv = outlook_rules.convert(con, rule)
+    if not conv.ok:
+        raise ValueError(f"Rule '{rule.name}' cannot become an Outlook rule: " + "; ".join(conv.blockers))
+    done = [a["id"] for a in con.execute(
+        "SELECT id, changes FROM actions WHERE account=? AND undone=0", (outlook.ACCOUNT,))
+        if store.loads(a["changes"]).get("kind") == "outlook_rule"
+        and store.loads(a["changes"]).get("rule") == rule.name]
+    by_id, _ = _label_maps(con, outlook.ACCOUNT)
+    plan_id = _create_plan(con, f"Outlook rule for rule '{rule.name}'", [], kind="outlook_rule",
+                           meta={"rule": rule.name, "body": conv.body}, account=outlook.ACCOUNT)
+    out = {"plan_id": plan_id, "rule": rule.name, "outlook_rule": outlook_rules.describe(conv.body, by_id),
+           "notes": conv.notes + [OUTLOOK_RULE_NOTE]}
+    if done:
+        out["warning"] = f"This server already created an Outlook rule for '{rule.name}' (action {done[0]}); " \
+                         "apply_action refuses to create the same rule twice."
+    return out
+
+
+def _same_rule(existing: dict, body: dict) -> bool:
+    return existing.get("displayName") == body["displayName"] or all(
+        (existing.get(k) or {}) == (body.get(k) or {}) for k in ("conditions", "exceptions", "actions"))
+
+
+def _apply_outlook_rule_plan(svc, con, plan, prov: providers.Provider) -> dict:
+    meta = store.loads(plan["meta"])
+    body = meta["body"]
+    for r in outlook.list_inbox_rules(svc):
+        if _same_rule(r, body):
+            raise ValueError(f"An Outlook rule like this already exists ('{clean(r.get('displayName', ''), 80)}'); "
+                             "nothing was created.")
+    rid = outlook.create_inbox_rule(svc, body)
+    con.execute("UPDATE plans SET applied=1 WHERE id=?", (plan["id"],))
+    changes = {"kind": "outlook_rule", "outlook_rule_id": rid, "rule": meta["rule"]}
+    cur = con.execute(
+        "INSERT INTO actions(plan_id,ts,account,description,changes) VALUES(?,?,?,?,?)",
+        (plan["id"], int(time.time()), prov.account, plan["description"], store.dumps(changes)),
+    )
+    con.commit()
+    return {"action_id": cur.lastrowid, "outlook_rule_created": body["displayName"], "note": OUTLOOK_RULE_NOTE}
+
+
+def _undo_outlook_rule(svc, con, action_id: int, ch: dict) -> dict:
+    try:
+        outlook.delete_inbox_rule(svc, ch["outlook_rule_id"])
+        gone_already = False
+    except graph.GraphError as e:
+        if e.status != 404:
+            raise
+        gone_already = True
+    con.execute("UPDATE actions SET undone=1 WHERE id=?", (action_id,))
+    con.commit()
+    return {"undone": True, "outlook_rule_removed": ch["rule"],
+            **({"note": "The rule had already been removed in Outlook."} if gone_already else {})}
+
+
 # ---------------------------------------------------------------- registro
 
 _RO = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
@@ -1208,6 +1293,7 @@ READ_TOOLS = [
     (list_rules, _RO), (describe_rules, _RO), (run_rules, _LOCAL_ONLY), (save_rule, _LOCAL_ONLY), (delete_rule, _LOCAL_ONLY),
     (set_rules_auto_preview, _LOCAL_ONLY), (export_rules, _RO), (import_rules, _LOCAL_ONLY),
     (export_filters_xml, _RO), (create_gmail_filter, _LOCAL_ONLY),
+    (outlook_rules_report, _RO), (create_outlook_rule, _LOCAL_ONLY),
     (rename_label, _LOCAL_ONLY), (merge_labels, _LOCAL_ONLY), (digest, _LOCAL_ONLY),
 ]
 WRITE_TOOLS = [(create_labels, _WRITE), (apply_action, _WRITE), (undo_action, _WRITE)]

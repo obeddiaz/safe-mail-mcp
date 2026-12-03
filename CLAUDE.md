@@ -41,7 +41,7 @@ descriptions are in English; the deployment guides (`deploy/pi/*.md`) and sessio
 | `src/safe_mail_mcp/providers.py` | `Provider` interface, registry `PROVIDERS` / `get(account)`, `Account` Literal (tool param), `GmailProvider`, Gmail links, `account_key` |
 | `src/safe_mail_mcp/errors.py` | `AuthRequired`, `SyncBusy` shared by providers (`gmail.AuthRequired` is the same class) |
 | `src/safe_mail_mcp/outlook_auth.py` | Outlook sign-in (MSAL public client, consumers authority, device code); cache `outlook_token_cache.json` 0600 in the data dir; `OUTLOOK_CLIENT_ID` env |
-| `src/safe_mail_mcp/graph.py` | Graph client: `check_request` refuses message requests without `$select` or with body/bodyPreview/uniqueBody/attachments/`$expand`/`$value`; always `Prefer: IdType="ImmutableId"`; 429/503/504 retry; `$batch` ≤20. Writes are a closed list in `check_write`: message `isRead`/`importance`, move (never to Deleted Items/Junk/Sent/Drafts/Outbox), create/rename a folder; message writes carry `$select=id,parentFolderId` + `return=minimal` |
+| `src/safe_mail_mcp/graph.py` | Graph client: `check_request` refuses message requests without `$select` or with body/bodyPreview/uniqueBody/attachments/`$expand`/`$value`; always `Prefer: IdType="ImmutableId"`; 429/503/504 retry; `$batch` ≤20. Writes are a closed list in `check_write`: message `isRead`/`importance`, move (never to Deleted Items/Junk/Sent/Drafts/Outbox), create/rename a folder, create an inbox rule (actions: move/markAsRead/markImportance/stopProcessingRules only), DELETE only of an inbox rule (undo of one this server created); message writes carry `$select=id,parentFolderId` + `return=minimal` |
 | `src/safe_mail_mcp/outlook.py` | Outlook sync: folders → labels (names from the Inbox down), per-folder delta (`outlook.delta` state, resumable), removals verified with Graph before deleting (moves never delete); `write_*` changes (moves, read, importance, create/rename folder) |
 | `src/safe_mail_mcp/headers.py` | Header signals (List-Unsubscribe, List-Id, bulk, spf/dkim/dmarc) shared by Gmail and Outlook |
 | `src/safe_mail_mcp/outlook_check.py` | `safe-mail-mcp outlook-check`: read-only report (counts/formats only) |
@@ -50,6 +50,7 @@ descriptions are in English; the deployment guides (`deploy/pi/*.md`) and sessio
 | `src/safe_mail_mcp/query.py` | `Filters` model → SQL; subject presets (`codes`, `security`) as regex and as Gmail phrases |
 | `src/safe_mail_mcp/rules.py` | Saved rules: storage, evaluation (priority, stop_processing), guards, plain-language descriptions |
 | `src/safe_mail_mcp/gmail_filters.py` | Rules → Gmail search / filter XML |
+| `src/safe_mail_mcp/outlook_rules.py` | Rules → Outlook inbox rules (`messageRule`): predicates, guard as exception, `sequence` = priority |
 | `src/safe_mail_mcp/digest.py` | `digest`: new mail in key labels, "new" = not shown before |
 | `src/safe_mail_mcp/remote.py` | HTTP transport, JWT verification, public `/` and `/privacy` pages |
 | `src/safe_mail_mcp/site/` | Public pages (English). Keep the privacy policy accurate to what the code does |
@@ -81,7 +82,7 @@ Key data model facts:
 - Every provider writes the canonical system label ids (`INBOX`, `UNREAD`, `SENT`, ...) into the index.
   Tools take `account` (default `"gmail"`); plans/actions carry their account, so apply/undo pick the provider.
 - Providers call their API module at call time (`gmail.sync(...)`), because tests monkeypatch those functions.
-- Plans: `kind` in `labels` (groups of `{ids, add, remove}`), `gmail_filter`, `label_rename`; `meta` JSON.
+- Plans: `kind` in `labels` (groups of `{ids, add, remove}`), `gmail_filter`, `outlook_rule`, `label_rename`; `meta` JSON.
   `actions.changes` records only effective changes so undo is exact.
 
 ## Working conventions

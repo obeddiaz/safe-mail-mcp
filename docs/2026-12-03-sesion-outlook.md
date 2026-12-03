@@ -98,6 +98,32 @@ Los cambios de M2 están **sin commit**, listos para revisar.
   mover y deshacer, archivar + leído, importancia, fallo parcial, reintentos y lotes de 20, deshacer con
   un correo movido después, nunca a Correo no deseado, reglas, renombrar, fusionar y reglas compartidas.
 
+## M5: reglas de Outlook a partir de las reglas guardadas
+
+- **Carpetas, no categorías.** Las reglas de Outlook mueven a la carpeta de la regla (o a Archivo si
+  archiva), marcan como leído o importante, y pueden detener las reglas siguientes. Nunca asignan
+  categorías, borran, reenvían ni mueven a Elementos eliminados o Correo no deseado.
+- **Prioridad.** En Outlook las reglas sí tienen orden: `sequence` es la prioridad de la regla guardada y
+  "detener reglas" equivale a `stop_processing`.
+- **Qué no se puede convertir** (con el motivo): autenticación (`auth_fail`), envío masivo, expresiones
+  regulares, fechas, etiquetas, categorías de Gmail, "cualquiera de" entre condiciones de distinto tipo,
+  dos condiciones de asunto a la vez, y la protección "le has escrito" (Cleanup/Suspicious).
+- **Protección de seguridad.** Una regla que saca correo de la bandeja lleva como excepción las palabras
+  de seguridad y códigos. Si además tiene una excepción de otro tipo (por ejemplo un remitente), no se
+  convierte: no está comprobado cómo combina Outlook varias excepciones y la protección no puede depender
+  de eso.
+- **Herramientas.** `outlook_rules_report()` (solo lectura) dice qué reglas se pueden convertir y qué
+  harían. `create_outlook_rule(rule_id)` es una vista previa con `plan_id`; `apply_action` la crea (nunca
+  dos veces) y `undo_action` borra esa regla y solo esa.
+- **Arreglo de M4.** Al crear una carpeta se pedía a Microsoft una respuesta mínima, que podía llegar sin el
+  id de la carpeta nueva. Ahora eso solo se pide al cambiar correos.
+- **Tests.** 19 nuevos (311 en total).
+
+## Pendiente (después de M5)
+
+- El dueño prueba con UNA regla (pasos en el mensaje final) y con UN correo (M4).
+- M6: despliegue final y documentación (página de privacidad con Microsoft).
+
 ## Pendiente (después de M4)
 
 - El dueño prueba con UN correo (pasos en el mensaje final de la sesión) y revisa los puntos "To check on

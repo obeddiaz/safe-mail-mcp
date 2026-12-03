@@ -9,7 +9,9 @@ Safety rules enforced here, not left to callers:
   * 429/503/504 are retried after Retry-After (or exponential backoff), inside $batch too.
   * Writes are a closed list (check_write): a message's read state and importance, moving a message to
     a folder (never to Deleted Items, Junk Email or Recoverable Items), creating a mail folder and
-    renaming one. Nothing is deleted or sent. Message writes ask for `$select=id,parentFolderId` and
+    renaming one, creating an inbox rule that only moves / marks read / marks important, and deleting an
+    inbox rule (the server only does that to undo a rule it created). No message or folder is deleted,
+    nothing is sent or forwarded. Message writes ask for `$select=id,parentFolderId` and
     `Prefer: return=minimal`, so Graph has no reason to answer with content.
 """
 
@@ -37,7 +39,12 @@ _WRITES = [
     ("POST", re.compile(r"^/?me/messages/[^/?]+/move$"), {"destinationId"}),
     ("POST", re.compile(r"^/?me/mailFolders/[^/?]+/childFolders$"), {"displayName"}),
     ("PATCH", re.compile(r"^/?me/mailFolders/[^/?]+$"), {"displayName"}),
+    ("POST", re.compile(r"^/?me/mailFolders/inbox/messageRules$"),
+     {"displayName", "sequence", "isEnabled", "conditions", "exceptions", "actions"}),
 ]
+_RULE_PATH = re.compile(r"^/?me/mailFolders/inbox/messageRules/[^/?]+$")
+RULE_ACTIONS = {"moveToFolder", "markAsRead", "markImportance", "stopProcessingRules"}
+RULE_PREDICATES = {"fromAddresses", "senderContains", "subjectContains", "headerContains"}
 FORBIDDEN_DESTINATIONS = {"deleteditems", "junkemail", "recoverableitemsdeletions", "outbox", "sentitems",
                           "drafts", "searchfolders"}
 WRITE_SELECT = "id,parentFolderId"
@@ -83,6 +90,10 @@ def check_request(path: str, params: dict | None = None) -> None:
 def check_write(method: str, path: str, body: dict) -> None:
     """Refuses any write outside the closed list above (and any body key it does not name)."""
     route = urlsplit(path).path
+    if method == "DELETE":
+        if _RULE_PATH.match(route) and not body:
+            return   # only an inbox rule (the server deletes only the ones it created, to undo them)
+        raise ValueError(f"Write refused: DELETE {route} is not something this server does.")
     for m, pattern, keys in _WRITES:
         if method == m and pattern.match(route):
             if not body or set(body) - keys:
@@ -97,8 +108,27 @@ def check_write(method: str, path: str, body: dict) -> None:
                                  "Sent Items, Drafts or Outbox.")
             if "displayName" in body and not str(body["displayName"]).strip():
                 raise ValueError("Write refused: a folder needs a name.")
+            if "actions" in body:
+                _check_rule(body)
             return
     raise ValueError(f"Write refused: {method} {route} is not something this server does.")
+
+
+def _check_rule(body: dict) -> None:
+    acts = body.get("actions") or {}
+    if not acts or set(acts) - RULE_ACTIONS:
+        raise ValueError(f"Write refused: an inbox rule may only {sorted(RULE_ACTIONS)}.")
+    dest = acts.get("moveToFolder")
+    if dest is not None and (not isinstance(dest, str) or dest.lower() in FORBIDDEN_DESTINATIONS):
+        raise ValueError("Write refused: a rule never moves mail to Deleted Items, Junk Email, Sent Items, "
+                         "Drafts or Outbox.")
+    if acts.get("markImportance") not in (None, "high", "normal"):
+        raise ValueError("Write refused: importance must be 'normal' or 'high'.")
+    for part in ("conditions", "exceptions"):
+        if set(body.get(part) or {}) - RULE_PREDICATES:
+            raise ValueError(f"Write refused: rule {part} may only use {sorted(RULE_PREDICATES)}.")
+    if not body.get("conditions"):
+        raise ValueError("Write refused: a rule without conditions would act on every message.")
 
 
 def _write_url(path: str) -> str:
@@ -196,10 +226,12 @@ class GraphClient:
 
     # ---------------------------------------------------------------- writes (closed list)
 
-    def write(self, method: str, path: str, body: dict) -> dict:
+    def write(self, method: str, path: str, body: dict | None) -> dict:
         """One write from the closed list (check_write). Returns Graph's answer, if any."""
         check_write(method, path, body)
-        return self._send(method, self._url(_write_url(path)), json=body, prefer=("return=minimal",))
+        # return=minimal only for messages: creating a folder or a rule must answer with its id.
+        minimal = ("return=minimal",) if _MESSAGE_PATH.search("/" + path.lstrip("/")) else ()
+        return self._send(method, self._url(_write_url(path)), json=body, prefer=minimal)
 
     def write_batch(self, items: list[dict]) -> dict[str, dict]:
         """Writes through $batch, at most 20 per call. items: {"id", "method", "url", "body"}. Every
