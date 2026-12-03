@@ -1,12 +1,14 @@
 """Saved rules: evaluated against the local index, they only ever produce a PLAN.
 
-Nothing here talks to Gmail's modify endpoints: run() returns label groups that the server
-stores as a plan, and apply_action applies it after the user confirms.
+Nothing here talks to a mailbox: run() returns label groups that the server stores as a plan, and
+apply_action applies it after the user confirms. In Outlook (one folder per message) adding a label is
+a move, so a rule may add at most one folder and the first rule that picks a folder decides.
 
 Two guards hold no matter how a rule is written:
   1. A rule that adds Cleanup or Suspicious never touches mail from addresses the user has written to.
   2. A rule that archives never archives a message whose subject looks like a security notice or a
-     login code, or that already carries the Security / Security/Codes label.
+     login code, or that already carries the Security / Security/Codes label. In Outlook, moving to a
+     folder other than Security counts as archiving.
 """
 
 import re
@@ -265,23 +267,37 @@ def describe_filters(f: query.Filters) -> str:
 
 
 def describe(con, rule: Rule, account: str = "gmail") -> str:
+    prov = providers.get(account)
     actions = []
-    if rule.add_labels:
-        actions.append(f"label it {_quote(rule.add_labels)}")
-    if rule.remove_labels:
-        actions.append(f"remove label {_quote(rule.remove_labels)}")
+    if prov.one_folder:
+        # Outlook: labels are folders and a message is in one of them.
+        if rule.add_labels:
+            actions.append(f"move it to folder {_quote(rule.add_labels)}")
+        if rule.remove_labels:
+            actions.append(f"move it from folder {_quote(rule.remove_labels)} back to the inbox")
+    else:
+        if rule.add_labels:
+            actions.append(f"label it {_quote(rule.add_labels)}")
+        if rule.remove_labels:
+            actions.append(f"remove label {_quote(rule.remove_labels)}")
     if rule.mark_important:
         actions.append("mark it important")
     if rule.mark_read:
         actions.append("mark it read")
-    actions.append("archive it" if rule.archive else "leave it in the inbox")
+    if prov.one_folder and rule.add_labels:
+        pass  # the move already takes it out of the inbox
+    elif rule.archive:
+        actions.append("move it to Archive" if prov.one_folder else "archive it")
+    else:
+        actions.append("leave it in the inbox")
     text = f"If {describe_filters(rule.filters)}: {', '.join(actions)}."
     if rule.stop_processing:
         text += " Later rules skip these messages."
     notes = []
     if any(_is_named(x, PROTECTED_TARGETS) for x in rule.add_labels):
         notes.append("never touches senders you have written to")
-    if rule.archive:
+    moves_out = prov.one_folder and any(x.strip().lower() not in SECURITY_LABELS for x in rule.add_labels)
+    if rule.archive or moves_out:
         notes.append("never archives security notices or login codes")
     if rule.accounts is not None:
         notes.append(f"only on {', '.join(rule.accounts)}")
@@ -291,6 +307,10 @@ def describe(con, rule: Rule, account: str = "gmail") -> str:
         missing = missing_labels(con, rule, account)
         if missing:
             notes.append(f"SKIPPED until these labels exist: {_quote(missing)}")
+        elif prov.one_folder:
+            n = len(prov.folders_in({query.resolve_label(con, x, account) for x in rule.add_labels}))
+            if n > 1:
+                notes.append(f"SKIPPED on {prov.display}: a message is in one folder and this rule adds {n}")
     if not rule.enabled:
         notes.append("DISABLED")
     if notes:
@@ -362,6 +382,11 @@ def run(con, since: str = "last_sync", rule_ids: list[str] | None = None, sample
             continue
         add = {query.resolve_label(con, x, account) for x in rule.add_labels}
         rem = {query.resolve_label(con, x, account) for x in rule.remove_labels}
+        folders = prov.folders_in(add)
+        if len(folders) > 1:
+            skipped.append({"rule": rule.name, "reason": f"{prov.display} keeps a message in one folder; "
+                            f"this rule adds {len(folders)}: {[by_id.get(x, x) for x in folders]}"})
+            continue
         if rule.archive:
             rem.add("INBOX")
         if rule.mark_read:
@@ -369,7 +394,9 @@ def run(con, since: str = "last_sync", rule_ids: list[str] | None = None, sample
         if rule.mark_important:
             add.add("IMPORTANT")
         protect = any(_is_named(by_id.get(x), PROTECTED_TARGETS) for x in add)
-        archives = "INBOX" in rem
+        # In a one-folder mailbox, adding a folder moves the message out of the Inbox: that archives too,
+        # unless the folder is a Security one (security mail must be able to go there).
+        archives = "INBOX" in rem or bool(folders and not set(folders) & sec_ids)
 
         w, p = query.where(con, rule.filters, account=account)
         rows = con.execute(
@@ -391,8 +418,10 @@ def run(con, since: str = "last_sync", rule_ids: list[str] | None = None, sample
             if rule.stop_processing:
                 claimed.add(r["id"])
             pm = per_msg.setdefault(r["id"], {"add": set(), "remove": set(), "rules": [], "labels": labels})
-            # Earlier (higher-priority) rules win: a later rule cannot undo what an earlier one decided.
-            pm["add"] |= {x for x in add if x not in pm["remove"]}
+            # Earlier (higher-priority) rules win: a later rule cannot undo what an earlier one decided,
+            # and in a one-folder mailbox the first rule that picks a folder decides where it goes.
+            mine = add - set(folders) if prov.folders_in(pm["add"]) else add
+            pm["add"] |= {x for x in mine if x not in pm["remove"]}
             pm["remove"] |= {x for x in rem if x not in pm["add"]}
             pm["rules"].append(rule.name)
         report.append({"rule": rule.name, "rule_id": rule.id, "matched": matched,
@@ -402,8 +431,9 @@ def run(con, since: str = "last_sync", rule_ids: list[str] | None = None, sample
     groups: dict[tuple, list[str]] = {}
     changed_by_rule: dict[str, list[str]] = {}
     for mid, pm in per_msg.items():
-        add = sorted(pm["add"] - pm["labels"])
-        rem = sorted(pm["remove"] & pm["labels"])
+        want_add, want_rem = prov.settle(pm["labels"], pm["add"], pm["remove"])
+        add = sorted(want_add - pm["labels"])
+        rem = sorted(want_rem & pm["labels"])
         if not add and not rem:
             continue
         groups.setdefault((tuple(add), tuple(rem)), []).append(mid)

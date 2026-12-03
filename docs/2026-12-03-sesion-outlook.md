@@ -47,4 +47,31 @@ Los cambios de M2 están **sin commit**, listos para revisar.
   `index_status(account="outlook")`.
 - Sin comprobar con la cuenta real: que `parentFolderId` use el mismo formato de ID que la lista de
   carpetas. Si `unverified` sale alto después de mover correos, es eso (detalle en el plan).
-- Siguiente: M3 (sender_stats, reglas en vista previa, digest para Outlook).
+- ~~Siguiente: M3~~ hecho, ver abajo.
+
+## M3: lectura completa para Outlook
+
+- **Decisión confirmada.** Las reglas guardadas son compartidas por las dos cuentas (`accounts` las
+  limita) y en Outlook las etiquetas son **carpetas**, no categorías: el nombre de etiqueta de una regla
+  se busca entre las carpetas de Outlook (`Jobs/Recruiters` = subcarpeta Recruiters dentro de Jobs).
+- **Una carpeta por correo.** En Outlook, añadir una etiqueta es **mover** el correo (sale de la Bandeja
+  de entrada o de la carpeta donde estaba); archivar es mover a Archivo; quitar la carpeta donde está lo
+  devuelve a la Bandeja de entrada. Enviados, Borradores, Correo no deseado y Elementos eliminados nunca
+  se mueven. Una regla puede añadir como máximo una carpeta (si añade más, en Outlook se salta y se
+  explica por qué); con varias reglas, la primera que elige carpeta decide.
+- **Protección de seguridad.** Mover a una carpeta saca el correo de la bandeja, así que cuenta como
+  archivar: los avisos de seguridad y códigos se quedan en la bandeja, salvo que la carpeta destino sea
+  Security.
+- **Herramientas.** `run_rules`, `describe_rules` y `preview_action` funcionan con `account="outlook"`
+  como vista previa (`preview_only`); `apply_action` sigue rechazando cambios en Outlook hasta M4.
+  `sender_stats` da `focused` (correos en Prioritarios) en lugar de la categoría de Gmail y
+  `user_wrote_to_them` a partir de Enviados. `digest(account="outlook")` usa carpetas y enlaces de
+  Outlook web; `digest(account="all")` junta las dos cuentas, cada una con su propia "última revisión".
+  Si la sincronización previa del digest falla, el digest sale igual con un aviso.
+- **Tests.** 17 nuevos con filas tipo Outlook (273 en total).
+
+## Pendiente (después de M3)
+
+- Probar las llamadas de solo lectura en una conversación nueva de claude.ai (después de desplegar).
+- M4: aplicar/deshacer en Outlook, y la pregunta "¿renombrar en ambos buzones o solo en este?" para
+  reglas compartidas (todavía no está hecha).

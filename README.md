@@ -2,7 +2,7 @@
 
 Metadata-only MCP server for organizing Gmail with Claude: rules, labels, Gmail filters and cleanup.
 Every change is previewed, confirmed and undoable. It never reads message bodies and never sends mail.
-Outlook (outlook.com) is being added: its mailbox is indexed and searchable; changes come later.
+Outlook (outlook.com) is being added: its mailbox is indexed, searchable and covered by the read tools (stats, rules preview, digest); changes come later.
 
 It is a personal tool: one person runs it against their own mailbox, either locally (stdio) or on a
 small home server (Raspberry Pi) reachable from claude.ai over HTTPS with OAuth.
@@ -46,12 +46,18 @@ without it behave as always) or `"outlook"`. `index_status()` without `account` 
 the plan or action. Each provider (`providers.py`) writes the same system label ids (`INBOX`, `UNREAD`,
 `SENT`, `DRAFT`, `SPAM`, `TRASH`, `IMPORTANT`) into the index, so filters, rules and the digest are shared.
 Outlook is the second provider (plan: [`docs/outlook-plan.md`](docs/outlook-plan.md)). Reading works
-(`index_status`, `search`, `list_labels`); tools that change the Outlook mailbox refuse with a clear
+(`index_status`, `search`, `list_labels`, `sender_stats`, `describe_rules`, `run_rules` and
+`preview_action` as previews, `digest`); applying a plan to the Outlook mailbox refuses with a clear
 error until changes are implemented. In Outlook a label is a **folder**: custom folders are the user
 labels (ids `Folder:<id>`, names are the folder path like `Parent/Child`), Inbox/Sent Items/Drafts/Junk
 Email/Deleted Items map to `INBOX`/`SENT`/`DRAFT`/`SPAM`/`TRASH` (sub-folders of Junk and Deleted Items
 carry `SPAM`/`TRASH` too), Archive is `ARCHIVE`; unread is `UNREAD`, high importance `IMPORTANT`,
 categories `Cat:<name>`, Focused Inbox `FOCUSED`. Search links are each message's Outlook web link.
+Because a message is in exactly one folder, adding a label in Outlook **moves** the message (out of the
+Inbox, or out of the folder it was in), `archive` moves it to Archive and removing the folder it is in
+moves it back to the Inbox; a plan or rule may add at most one folder. Saved rules are shared by both
+accounts (a rule's `accounts` limits it); label names are looked up per account, so in Outlook they
+name folders.
 
 ### Reading
 
@@ -60,7 +66,7 @@ categories `Cat:<name>`, Focused Inbox `FOCUSED`. Search links are each message'
 | `index_status()` | Totals by folder (Gmail: inbox, archived, sent, drafts, trash, spam; Outlook: inbox, archive, custom_folders, sent, drafts, trash, spam, other, plus `mailbox_total` to compare), unread, last sync. |
 | `list_labels()` | Labels with message, unread and in-inbox counts. |
 | `search(filters, include_sent, limit, offset)` | Messages matching filters (metadata only), each with its `thread_id` and a `url` that opens the conversation in Gmail web. |
-| `sender_stats(group_by, filters, …)` | Groups by sender or domain with signals: newsletter %, bulk %, auth failures, Gmail category, how often you wrote to them, sample subjects. |
+| `sender_stats(group_by, filters, …)` | Groups by sender or domain with signals: newsletter %, bulk %, auth failures, Gmail category (Outlook: `focused`, how many landed in the Focused inbox), how often you wrote to them (Sent / Sent Items recipients), sample subjects. |
 | `list_actions(limit)` | Applied actions, to review or undo. |
 | `gmail_sync()` | Pulls recent changes from Gmail into the index (does not change Gmail). |
 
@@ -68,7 +74,7 @@ categories `Cat:<name>`, Focused Inbox `FOCUSED`. Search links are each message'
 
 | Tool | What it does |
 |---|---|
-| `digest(since, labels, per_label, advance, sync)` | Compact list of new mail in the labels that matter (default Jobs/Recruiters, Security, Finance, Review), one line per message with a Gmail link. Made for a scheduled task. `since="last_check"` shows each message once, even if its label arrived late; `"24h"`, `"7d"` or a date give a fixed window; `advance=false` peeks without marking as seen. Never changes Gmail. |
+| `digest(since, labels, per_label, advance, sync, account)` | Compact list of new mail in the labels that matter (default Jobs/Recruiters, Security, Finance, Review; folders in Outlook), one line per message with a Gmail or Outlook link. `account="all"` gives one section per account, each with its own last check (accounts never synced are left out). Made for a scheduled task. `since="last_check"` shows each message once, even if its label arrived late; `"24h"`, `"7d"` or a date give a fixed window; `advance=false` peeks without marking as seen. Never changes the mailbox. |
 
 ### Changing labels on messages
 
@@ -88,7 +94,7 @@ Rules live in the index database and are created and edited from the chat; none 
 | `save_rule(rule)` | Creates or replaces a rule (same name or id replaces it). |
 | `list_rules()` / `describe_rules(with_counts)` | The rules as data, or in plain language with their guards and, optionally, how many messages each matches now. |
 | `delete_rule(rule_id)` | Removes a rule definition (never mail); returns it so it can be restored. |
-| `run_rules(since, rule_ids)` | **Always a dry run**: what each rule would change, with samples, and a `plan_id` for `apply_action`. `since`: `last_sync` (messages indexed after the last applied run), `all`, or a date. |
+| `run_rules(since, rule_ids)` | **Always a dry run**: what each rule would change, with samples, and a `plan_id` for `apply_action`. `since`: `last_sync` (messages indexed after the last applied run), `all`, or a date. In Outlook a rule that adds a folder moves the message there (at most one folder per rule; the first rule that picks a folder wins), and moving out of the Inbox follows the archive guard (except into Security). |
 | `set_rules_auto_preview(enabled)` | Makes `gmail_sync` also return a rules preview (never applied). |
 | `export_rules()` / `import_rules(rules_json, replace_existing)` | Back up or copy rules as JSON. Import validates all rules before saving any. |
 

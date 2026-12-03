@@ -17,8 +17,8 @@ principles and tools as Gmail. Written so each milestone can run in a fresh Clau
 |---|---|---|---|
 | M0 Provider layer | done | da83a50 | Gmail unchanged (tests untouched, real-index outputs identical) |
 | M1 Outlook login + Graph check | done | 4b06e33, 95757d8 | Sign-in works on the PC; check results in Handoff notes; mapping table corrected |
-| M2 Outlook sync, index_status, search | done (owner check on the Pi pending) | uncommitted, for review | Tests green (256); first full sync on the Pi and `index_status(account="outlook")` still to check |
-| M3 sender_stats, rules preview, digest | todo | | |
+| M2 Outlook sync, index_status, search | done (owner check on the Pi pending) | 9c942b3 | Tests green (256); first full sync on the Pi and `index_status(account="outlook")` still to check |
+| M3 sender_stats, rules preview, digest | done | uncommitted, for review | Tests green (273); try the read-only calls in a new claude.ai conversation |
 | M4 Changes: categories, archive, read; apply/undo | todo | | |
 | M5 Outlook inbox rules from saved rules | todo | | |
 | M6 Deploy + docs | todo | | |
@@ -161,6 +161,44 @@ For M3/M4:
 - `run_rules`/`sender_stats`/`digest` with `account="outlook"` were not reviewed (M3). `preview_action`
   works; `apply_action` refuses.
 - Optional M3 signals: `compauth` and SCL headers are not stored yet.
+
+### M3 (2026-12-03) — read side for Outlook
+
+Prompt item 2 was already decided: **rules are shared** (M0, optional `accounts` scope) and **Outlook
+labels are folders, not categories** (after M1). Rule label names resolve by name in each account's
+`labels` table, so in Outlook they name folder paths (`Jobs/Recruiters` = sub-folder Recruiters of Jobs).
+
+What exists now:
+- `Provider.one_folder` (Outlook True), `Provider.folders_in(labels)` (Outlook: `INBOX`, `ARCHIVE`,
+  `Folder:*`) and `Provider.settle(current, add, rem)`: turns label changes into the real change for
+  one message. Gmail: unchanged. Outlook: adding a folder = add it + remove the current folder; removing
+  `INBOX` (archive) = add `ARCHIVE`; removing the folder it is in = add `INBOX`; mail in Sent, Drafts,
+  Junk, Deleted Items or other well-known folders is never moved (flags only).
+  **Outlook plans therefore contain `ARCHIVE` and `Folder:*` adds/removes**: M4's `modify` must take a
+  group `{add: [target], remove: [source]}` as a move (and `allowed_system_labels` / the preview check
+  must accept `ARCHIVE` as a move target).
+- `rules.run`: a rule adding >1 folder is skipped on Outlook with the reason (still valid on Gmail);
+  the first rule (priority) that picks a folder decides it, later folder adds for that message are
+  dropped; moving to a folder counts as archiving for the security guard **unless the folder is
+  Security / Security/Codes**; changes go through `settle` before grouping. `describe` says "move it to
+  folder …", "move it to Archive".
+- `preview_action` on Outlook: refuses >1 folder; groups messages by their real move
+  (`will_change`, `already_done_or_not_movable`, `changes`, `preview_only`). Gmail path untouched.
+- `run_rules` on Outlook adds `preview_only`; `apply_action` still refuses in `modify` (nothing changes).
+- `sender_stats`: Outlook gets `focused` (count of `FOCUSED`) instead of `gmail_category`;
+  `user_wrote_to_them` = Sent Items To+Cc (Bcc is not stored).
+- `digest(account="all")`: `{"accounts": {...}, "total_new", "not_synced"}`; each account keeps its own
+  `digest.*` state and `digest_seen`; accounts with no messages in the index are left out. `sync=true`
+  no longer fails the digest when a sync fails (AuthRequired, Graph/HTTP error): it reports `sync` and
+  shows the index as it is (also for Gmail alone).
+
+For M4:
+- Shared-rule rename choice (both mailboxes / only this one, see Decisions) is **still not implemented**:
+  `rename_label_refs` renames in every rule that runs on the account, shared ones included. Since Outlook
+  is indexed now, renaming a Gmail label used by a shared rule makes that rule miss the Outlook folder
+  (it shows "labels do not exist" on Outlook). Implement the choice with Outlook rename/merge in M4.
+- Still not stored: `compauth` and SCL signals (optional; need a column + resync).
+- Not checked on real data in M3: the PC index has no Outlook rows (the Pi holds them).
 
 ---
 

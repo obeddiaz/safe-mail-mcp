@@ -71,6 +71,9 @@ class Provider:
     categories: dict[str, str] = {}
     # System labels a plan may add or remove; anything else upper-case is refused.
     allowed_system_labels: frozenset[str] = frozenset()
+    # True when a message lives in exactly one folder and user labels are folders (Outlook): adding a
+    # label moves the message, so a change may name at most one folder.
+    one_folder: bool = False
 
     # ---- sign-in and sync
     def client(self):
@@ -94,6 +97,15 @@ class Provider:
 
     def _unsupported(self, what: str):
         raise ValueError(f"{self.display} cannot {what} yet.")
+
+    def folders_in(self, labels) -> list[str]:
+        """The labels that are folders a message can be moved to (none unless one_folder)."""
+        return []
+
+    def settle(self, current: set[str], add: set[str], rem: set[str]) -> tuple[set[str], set[str]]:
+        """The changes that really reach a message with labels `current`, as label adds/removes.
+        Labels are independent here; one-folder providers turn them into a move."""
+        return set(add), set(rem)
 
     def modify(self, client, ids: list[str], add: list[str], remove: list[str]) -> None:
         self._unsupported("change messages")
@@ -220,6 +232,32 @@ class OutlookProvider(Provider):
     user_label_prefix = outlook.FOLDER_PREFIX
     categories: dict[str, str] = {}
     allowed_system_labels = frozenset({"INBOX", "UNREAD", "IMPORTANT"})
+    one_folder = True
+    # Folders a plan may move a message out of or into. Sent, Drafts, Junk, Deleted Items and the other
+    # well-known folders are never a source or a target.
+    MOVABLE = ("INBOX", "ARCHIVE")
+
+    def folders_in(self, labels) -> list[str]:
+        return sorted(x for x in labels if x in self.MOVABLE or self.is_user_label(x))
+
+    def settle(self, current, add, rem):
+        """A message is in one folder: adding a folder moves it there (out of the Inbox, or out of the
+        folder it was in); removing INBOX (archive) moves it to Archive; removing the folder it is in
+        moves it back to the Inbox. Mail outside the Inbox, Archive and custom folders is never moved
+        (only read state and importance change). `add` holds at most one folder (callers check)."""
+        add, rem = set(add), set(rem)
+        targets = self.folders_in(add)
+        flags_add, flags_rem = add - set(targets), rem - set(self.folders_in(rem))
+        here = self.folders_in(current)
+        if len(here) != 1:   # sent, drafts, spam, other well-known folders: no moves
+            return flags_add, flags_rem
+        here = here[0]
+        target = targets[0] if targets else None
+        if target is None and here in rem:
+            target = "ARCHIVE" if here == "INBOX" else "INBOX"
+        if target and target != here:
+            return flags_add | {target}, flags_rem | {here}
+        return flags_add, flags_rem
 
     def client(self):
         from . import graph, outlook_auth

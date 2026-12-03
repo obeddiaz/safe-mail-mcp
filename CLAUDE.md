@@ -68,6 +68,9 @@ Key data model facts:
 - Outlook rows also have `folder_id` (the one folder a message is in) and `web_link` (NULL for Gmail).
   Outlook state keys: `outlook.folders`, `outlook.delta`, `outlook.full_done`, `outlook.mailbox_total`,
   `outlook.last_sync`.
+- Outlook is one folder per message (`Provider.one_folder`): adding a folder label is a move, and
+  `Provider.settle(current, add, rem)` turns label changes into that move (so Outlook plans carry
+  `ARCHIVE` / `Folder:*` add+remove pairs). Rules and `preview_action` go through it; Gmail's is a no-op.
 - Every provider writes the canonical system label ids (`INBOX`, `UNREAD`, `SENT`, ...) into the index.
   Tools take `account` (default `"gmail"`); plans/actions carry their account, so apply/undo pick the provider.
 - Providers call their API module at call time (`gmail.sync(...)`), because tests monkeypatch those functions.
