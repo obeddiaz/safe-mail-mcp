@@ -61,6 +61,21 @@ def _save_token(creds: Credentials) -> None:
         f.write(creds.to_json())
 
 
+def authorize() -> Credentials:
+    """Always opens Google's consent page and saves a new token (the old one stays until this succeeds).
+
+    prompt=consent makes Google show every requested permission again and issue a new refresh token,
+    which is what picks up newly added scopes and leaves 'Testing' mode's 7-day expiry behind."""
+    if not GOOGLE_CREDENTIALS.exists():
+        raise FileNotFoundError(f"Falta {GOOGLE_CREDENTIALS}")
+    flow = InstalledAppFlow.from_client_secrets_file(str(GOOGLE_CREDENTIALS), GMAIL_SCOPES)
+    print("Abriendo el navegador para autorizar Gmail. Si no se abre, copia en el navegador la URL que aparece abajo.",
+          file=sys.stderr, flush=True)
+    creds = flow.run_local_server(port=0, open_browser=True, prompt="consent")
+    _save_token(creds)
+    return creds
+
+
 def get_credentials(interactive: bool = False) -> Credentials:
     creds = None
     if GOOGLE_TOKEN.exists():
@@ -81,12 +96,7 @@ def get_credentials(interactive: bool = False) -> Credentials:
                 )
     if not interactive:
         raise AuthRequired("Gmail no está autorizado. Ejecuta en una terminal: uv run email-mcp auth gmail")
-    if not GOOGLE_CREDENTIALS.exists():
-        raise FileNotFoundError(f"Falta {GOOGLE_CREDENTIALS}")
-    flow = InstalledAppFlow.from_client_secrets_file(str(GOOGLE_CREDENTIALS), GMAIL_SCOPES)
-    creds = flow.run_local_server(port=0, open_browser=True)
-    _save_token(creds)
-    return creds
+    return authorize()
 
 
 def has_settings_scope() -> bool:

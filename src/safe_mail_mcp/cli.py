@@ -102,7 +102,8 @@ def main() -> None:
     from . import gmail, store
 
     if args.cmd == "auth":
-        svc = gmail.service(interactive=True)
+        gmail.authorize()  # siempre pide autorización nueva, aunque ya haya un token válido
+        svc = gmail.service()
         prof = gmail.execute(svc.users().getProfile(userId="me"))
         print(f"✔ Gmail autorizado: {prof['emailAddress']} ({prof['messagesTotal']} mensajes)")
         granted = set(gmail.get_credentials().scopes or [])
