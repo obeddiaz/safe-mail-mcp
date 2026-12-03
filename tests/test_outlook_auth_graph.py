@@ -29,7 +29,10 @@ class FakeApp:
         return {"user_code": "ABCD-1234", "message": "To sign in, open https://microsoft.com/devicelogin and enter ABCD-1234"}
 
     def acquire_token_by_device_flow(self, flow):
-        self.cache.has_state_changed = True
+        if "access_token" in FakeApp.device_result:
+            self.cache.add({"client_id": "c", "scope": ["User.Read"], "token_endpoint": "https://login.example/t",
+                            "response": {"access_token": "a", "refresh_token": "r", "expires_in": 3600,
+                                         "token_type": "Bearer", "scope": "User.Read"}})
         return FakeApp.device_result
 
     def get_accounts(self):
@@ -64,6 +67,7 @@ def test_device_code_sign_in_prints_the_code_and_saves_the_cache_0600(msal_app, 
     assert msal_app.flow_scopes == config.OUTLOOK_SCOPES
     assert msal_app.built[0]["authority"] == "https://login.microsoftonline.com/consumers"
     assert info["username"] == "someone@outlook.example"
+    assert info["refresh_token"] is True   # even though "offline_access" is not in the returned scopes
     mode = stat.S_IMODE(config.OUTLOOK_TOKEN_CACHE.stat().st_mode)
     assert mode == 0o600
     assert not config.OUTLOOK_TOKEN_CACHE.with_name("outlook_token_cache.json.tmp").exists()

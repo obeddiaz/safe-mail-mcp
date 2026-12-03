@@ -63,7 +63,10 @@ def authorize(out=None) -> dict:
     if "access_token" not in result:
         raise AuthRequired(f"Outlook sign-in failed: {result.get('error_description') or result.get('error')}")
     _save_cache(cache)
-    return {"scopes": result.get("scope", ""), "username": (result.get("id_token_claims") or {}).get("preferred_username", "")}
+    # Microsoft leaves offline_access out of the returned scopes; a saved refresh token is the real proof.
+    has_refresh = any(True for _ in cache.search(msal.TokenCache.CredentialType.REFRESH_TOKEN))
+    return {"scopes": result.get("scope", ""), "refresh_token": has_refresh,
+            "username": (result.get("id_token_claims") or {}).get("preferred_username", "")}
 
 
 def access_token() -> str:

@@ -89,8 +89,9 @@ def _outlook(cmd: str) -> None:
         # Microsoft may return scopes with the Graph prefix (https://graph.microsoft.com/Mail.ReadWrite).
         granted = {s.rsplit("/", 1)[-1].lower() for s in info["scopes"].split()}
         print(f"✔ Outlook signed in: {info['username']}")
-        for scope in OUTLOOK_SCOPES + ["offline_access"]:
+        for scope in OUTLOOK_SCOPES:
             print(f"  {'✔' if scope.lower() in granted else '✘'} {scope}")
+        print(f"  {'✔' if info['refresh_token'] else '✘'} offline_access (refresh token saved)")
         return
     outlook_auth.access_token()  # fail fast with the sign-in hint instead of six failed checks
     client = graph.GraphClient(outlook_auth.access_token, log=lambda m: print(m, file=sys.stderr, flush=True))
