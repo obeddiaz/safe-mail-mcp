@@ -41,4 +41,16 @@ y digest sepan de qué cuenta se trata, **sin cambiar nada para Gmail**. Sin có
 ### Pendiente
 
 - M1: inicio de sesión de Outlook (MSAL, código de dispositivo) y comprobaciones de Graph.
-- Para M3/M4: qué hacer cuando se renombra una etiqueta usada por una regla compartida solo en un buzón.
+- Para M3/M4: implementar la decisión sobre renombrar etiquetas usadas por reglas compartidas.
+
+### Decisión posterior: renombrar una etiqueta usada por una regla compartida
+
+Al renombrar o fusionar una etiqueta que usa una regla compartida, la vista previa pregunta si aplicarlo
+a ambos correos o solo a uno:
+
+- **Ambos**: se renombra la etiqueta en los dos buzones (si el otro la tiene) y la regla sigue compartida
+  con el nombre nuevo.
+- **Solo uno** (p. ej. Outlook): la regla original conserva el nombre viejo y queda solo para Gmail; se crea
+  una copia con el nombre nuevo solo para Outlook, llamada p. ej. `Promos (outlook)` (los nombres de
+  regla no se repiten; se puede cambiar).
+- `undo_action` lo revierte todo junto. Si la regla ya era de una sola cuenta, no se pregunta nada.

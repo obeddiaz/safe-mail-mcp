@@ -61,9 +61,9 @@ What exists now:
 
 To add Outlook (M1/M2): write `outlook.py` (+ `OutlookProvider` in providers.py), add it to `PROVIDERS`
 and `"outlook"` to `Account` only when sync works (so claude.ai never offers a half-working account).
-Open point for M3/M4: a shared rule renamed in one mailbox only (`rename_label_refs` renames in every rule
-that runs on that account, which includes shared rules, so the other account's label/category name
-then no longer matches; decide: scope the rule, or rename in both).
+Shared rule + label renamed in one mailbox: decided after M0, see "Shared rules and label renames" in
+Decisions. Today `rename_label_refs` renames in every rule that runs on that account (shared ones
+included); M3/M4 must replace that with the agreed behavior.
 
 Tests: `tests/test_providers.py` registers a fake second provider (`OtherProvider`) with monkeypatch;
 reuse it for Outlook-independent shared behavior.
@@ -81,6 +81,7 @@ reuse it for Outlook-independent shared behavior.
 | Metadata only | Every Graph message request uses an explicit `$select`; never `body`, `bodyPreview`, `uniqueBody`, attachments. Graph returns `bodyPreview` by default without `$select`. |
 | Stable IDs | Always send `Prefer: IdType="ImmutableId"`; index and undo rely on IDs surviving moves. |
 | Still vetoed | No send, no delete, no move to Deleted Items/Junk, no category deletion, no unsubscribe. |
+| Shared rules and label renames (agreed after M0, implement in M3/M4) | When `rename_label` or `merge_labels` touches a label used by a **shared** rule (no `accounts`, or both accounts), the preview asks: apply to both mailboxes or only this one? **Both**: the label is renamed in both mailboxes in one plan (if the other mailbox has a label/category with that name; if not, only the rule changes) and the rule stays shared with the new name. **Only this one**: the original rule keeps the old name and becomes `accounts=[<other account>]`; a copy with the new name is created with `accounts=[<this account>]`, named e.g. `<rule> (outlook)` (rule names are unique; the preview proposes the name and the user can change it). `undo_action` reverts everything together: deletes the copy, restores the original's scope, renames the label back. Rules already limited to one account: no question. |
 
 ## Gmail → Outlook mapping
 
