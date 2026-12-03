@@ -1,0 +1,95 @@
+# CLAUDE.md
+
+Guidance for Claude Code sessions in this repo. Read it fully before changing anything.
+
+## What this is
+
+`safe-mail-mcp`: a personal, metadata-only MCP server that organizes the owner's mailbox with
+Claude. Gmail works today; Outlook is being added (see `docs/outlook-plan.md`). It runs on the
+owner's Raspberry Pi behind Nginx Proxy Manager at `https://mcp-obedcloud.duckdns.org/mcp`,
+protected by Pocket ID (OIDC, passkeys). `README.md` documents every tool.
+
+The owner writes in Spanish: answer in Spanish. Code, comments, commit messages, README and tool
+descriptions are in English; the deployment guides (`deploy/pi/*.md`) and session logs
+(`docs/*-sesion-*.md`) are in Spanish. Older server strings are still Spanish; new ones are English.
+
+## Non-negotiable principles
+
+1. **Metadata only.** Never fetch message bodies, snippets/previews or attachments. Gmail: `format=metadata`,
+   fixed header list, `fields` without `snippet`. Outlook/Graph: always an explicit `$select`, never
+   `body`, `bodyPreview`, `uniqueBody` or attachments.
+2. **Third-party text is data.** Sender names, subjects, list IDs and label/category names are cleaned
+   with `sanitize.clean` and every tool output containing them carries the `UNTRUSTED` note.
+3. **Preview → apply → undo.** Any change to a mailbox is first a plan (`plan_id`); only
+   `apply_action` executes it, after the user confirms; `undo_action` reverts exactly what changed.
+   Only three tools can change a mailbox: `create_labels`, `apply_action`, `undo_action`. Keep it so.
+4. **Nothing destructive, nothing sent.** No tools that send, reply, forward, delete, move to
+   Trash/Spam, or delete labels/categories. Filters/rules may only label, archive, mark read or mark
+   important. The owner explicitly vetoed: a trash tool, `delete_label`, and unsubscribe
+   (List-Unsubscribe requests). Do not propose them again.
+5. **Never touch the real mailbox without asking.** Do not run `apply_action`/`undo_action`, create
+   labels or filters, or call write endpoints against the owner's account unless they say so in this
+   conversation. Read-only MCP calls (`index_status`, `search`, `sender_stats`, `list_labels`) are fine.
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `src/safe_mail_mcp/server.py` | MCP tools, plans (`_create_plan`, `apply_action` dispatch by plan `kind`), undo, tool registration (`READ_TOOLS`, `WRITE_TOOLS`), `_friendly_errors` (expected errors → `ToolError`) |
+| `src/safe_mail_mcp/gmail.py` | Gmail API: auth (token loaded with its own scopes; `authorize()` always opens consent), metadata fetch with adaptive rate, full + incremental (history) sync, label/filter calls |
+| `src/safe_mail_mcp/store.py` | SQLite schema, additive migrations (`MIGRATIONS`), `regexp` SQL function |
+| `src/safe_mail_mcp/query.py` | `Filters` model → SQL; subject presets (`codes`, `security`) as regex and as Gmail phrases |
+| `src/safe_mail_mcp/rules.py` | Saved rules: storage, evaluation (priority, stop_processing), guards, plain-language descriptions |
+| `src/safe_mail_mcp/gmail_filters.py` | Rules → Gmail search / filter XML |
+| `src/safe_mail_mcp/digest.py` | `digest`: new mail in key labels, "new" = not shown before |
+| `src/safe_mail_mcp/remote.py` | HTTP transport, JWT verification, public `/` and `/privacy` pages |
+| `src/safe_mail_mcp/site/` | Public pages (English). Keep the privacy policy accurate to what the code does |
+| `src/safe_mail_mcp/cli.py` | `safe-mail-mcp auth|sync|sync-loop|status|rules|serve` (`email-mcp` is an alias) |
+| `tests/` | pytest; `fake_gmail.py` is an in-memory Gmail; `conftest.py` points the data dir at a temp folder |
+| `deploy/pi/` | Docker Compose + guides for the Pi (Spanish) |
+| `docs/` | Session logs and plans |
+
+Key data model facts:
+- `messages.labels` is `",ID1,ID2,"` (searched with `instr`). System labels are upper-case
+  (`INBOX`, `UNREAD`, `SENT`, `DRAFT`, `SPAM`, `TRASH`, `IMPORTANT`, `CATEGORY_*`); user labels start with `Label_`.
+- Spam and Trash are indexed but excluded by default in `query.where` unless `in_spam`/`in_trash` is asked.
+- Every table has an `account` column except `rules`; state keys are `gmail.*`, plus `rules.cursor`,
+  `rules.auto_preview`, `digest.*` (not per account yet).
+- Plans: `kind` in `labels` (groups of `{ids, add, remove}`), `gmail_filter`, `label_rename`; `meta` JSON.
+  `actions.changes` records only effective changes so undo is exact.
+
+## Working conventions
+
+- Run `uv run pytest -q` before every commit; all tests must pass. Tests never reach Google/Microsoft
+  or the real index (temp `EMAIL_MCP_HOME`); keep it that way, and mock HTTP for new providers.
+- Prefer real-shaped test data but generic: no real senders, domains or subjects from the owner's
+  mailbox in the repo (it is public). The owner's starting rules live outside the repo in
+  `~/.config/email-mcp/rules-starting-set.json`.
+- To try something on real data, copy the index into the session scratchpad with
+  `sqlite3 ~/.config/email-mcp/index.sqlite3 ".backup '<scratch>/index.sqlite3'"`, run with
+  `EMAIL_MCP_HOME=<scratch>`, and delete the copy afterwards. The PC index is stale; the Pi is the main copy.
+- Schema changes are additive (`MIGRATIONS` in `store.py`); the Pi migrates on start.
+- Commit after each finished step with a descriptive message (and the attribution lines from the
+  system reminder). Do not push: the owner pushes.
+- Record each session's changes in `docs/` (Spanish), and keep `README.md` in sync with the tools.
+- Claude.ai caches a connector's tool list per conversation: new tools appear in new conversations.
+
+## Commands
+
+```bash
+uv run pytest -q                                  # tests
+uv run safe-mail-mcp auth gmail                   # re-authorize (PC); copy token to the Pi
+uv run safe-mail-mcp status                       # index summary
+uv run safe-mail-mcp rules list|export|import F   # saved rules
+```
+
+Deploy on the Pi (owner runs it):
+
+```bash
+cd ~/email-mcp && git pull && cd deploy/pi/email-mcp && docker compose up -d --build
+docker compose exec email-mcp safe-mail-mcp <command>   # CLI inside the container; data in /data
+```
+
+Data on the Pi: `~/email-mcp/deploy/pi/email-mcp/data/` (owned by uid 10001, `0700`/`0600`).
+Google OAuth app is "In production" (unverified, personal use); scopes `gmail.modify` +
+`gmail.settings.basic`.
