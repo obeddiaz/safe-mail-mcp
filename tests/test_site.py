@@ -27,7 +27,7 @@ def test_home_and_privacy_are_public():
     assert home.status_code == 200 and "Safe Mail MCP" in home.text and 'href="/privacy"' in home.text
     for path in ("/privacy", "/privacy.html"):
         r = c.get(path)
-        assert r.status_code == 200 and "Política de privacidad" in r.text
+        assert r.status_code == 200 and "Privacy Policy" in r.text
         assert "default-src 'none'" in r.headers["content-security-policy"]
         assert r.headers["content-type"].startswith("text/html")
 

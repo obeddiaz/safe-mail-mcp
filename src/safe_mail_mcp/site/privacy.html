@@ -1,34 +1,34 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Safe Mail MCP – Política de privacidad</title>
+<title>Safe Mail MCP – Privacy Policy</title>
 <style>body{font-family:system-ui,sans-serif;max-width:42rem;margin:3rem auto;padding:0 1rem;line-height:1.6;color:#222}</style>
 </head>
 <body>
-<h1>Política de privacidad – Safe Mail MCP</h1>
-<p><em>Última actualización: 2 de diciembre de 2026</em></p>
+<h1>Privacy Policy – Safe Mail MCP</h1>
+<p><em>Last updated: December 2, 2026</em></p>
 
-<h2>Uso</h2>
-<p>Safe Mail MCP es una herramienta de uso personal. Solo accede a la cuenta de correo de su propio autor, que la autoriza expresamente mediante OAuth.</p>
+<h2>Use</h2>
+<p>Safe Mail MCP is a personal tool. It only accesses the mailbox of its author, who explicitly authorizes it through OAuth.</p>
 
-<h2>Datos a los que accede</h2>
+<h2>Data it accesses</h2>
 <ul>
-  <li>Metadatos de los mensajes: remitente, destinatarios, asunto, fecha, etiquetas y encabezados técnicos (autenticación SPF/DKIM/DMARC, List-Unsubscribe).</li>
-  <li><strong>No</strong> descarga el cuerpo de los mensajes, sus fragmentos ni los adjuntos.</li>
+  <li>Message metadata: sender, recipients, subject, date, labels and technical headers (SPF/DKIM/DMARC authentication results, List-Unsubscribe).</li>
+  <li>It does <strong>not</strong> download message bodies, snippets or attachments.</li>
 </ul>
 
-<h2>Para qué se usan</h2>
-<p>Únicamente para clasificar, etiquetar, archivar y buscar mensajes del propio buzón, con reglas que define el propio usuario. Todo cambio se muestra primero como vista previa, se aplica solo con su confirmación y puede deshacerse. La aplicación no envía, reenvía ni elimina correos.</p>
-<p>Si el usuario lo pide expresamente, la aplicación puede solicitar la baja de una lista de correo usando el enlace de baja que el propio remitente incluye en sus mensajes (encabezado List-Unsubscribe). Esa solicitud va directamente al remitente y no incluye otros datos del buzón.</p>
+<h2>How the data is used</h2>
+<p>Only to sort, label, archive and search messages in the author's own mailbox, using rules the author defines. Every change is first shown as a preview, applied only after the author confirms it, and can be undone. The application does not send, forward or delete email.</p>
+<p>When the author explicitly asks, the application can request removal from a mailing list using the unsubscribe link that the sender itself includes in its messages (the List-Unsubscribe header). That request goes directly to the sender and contains no other mailbox data.</p>
 
-<h2>Almacenamiento</h2>
-<p>Los metadatos y los tokens de acceso se guardan en un servidor personal del autor (una Raspberry Pi en su domicilio), en un directorio accesible solo para el proceso de la aplicación. El acceso remoto a la aplicación requiere iniciar sesión con la llave de seguridad del autor. Los datos pueden borrarse en cualquier momento.</p>
+<h2>Storage</h2>
+<p>Metadata and access tokens are stored on the author's personal server (a Raspberry Pi at the author's home), in a directory only the application process can read. Remote access to the application requires signing in with the author's security key. The data can be deleted at any time.</p>
 
-<h2>Compartición</h2>
-<p>Los datos no se venden, no se comparten con terceros y no se usan para publicidad ni para entrenar modelos de IA. El uso de la información recibida de las API de Google cumple la
-<a href="https://developers.google.com/terms/api-services-user-data-policy">Política de datos de usuario de los servicios de API de Google</a>, incluidos los requisitos de uso limitado.</p>
+<h2>Sharing</h2>
+<p>To answer the author's own requests, the metadata involved in each request is passed to the AI assistant the author uses (Claude, by Anthropic) as part of that conversation. Beyond that, the data is not sold, not shared with anyone else, and not used for advertising or to train AI models. Use of information received from Google APIs adheres to the
+<a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
 
-<h2>Revocar el acceso</h2>
-<p>El acceso puede revocarse en cualquier momento desde <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</p>
+<h2>Revoking access</h2>
+<p>Access can be revoked at any time at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</p>
 </body>
 </html>
