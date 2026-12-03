@@ -19,6 +19,7 @@ Configuración (variables de entorno):
 import logging
 import os
 import sys
+from importlib.resources import files
 from urllib.parse import urlparse
 
 import anyio
@@ -26,6 +27,8 @@ import jwt
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import HTMLResponse
 
 from .server import build_server
 
@@ -87,6 +90,28 @@ class JWTVerifier:
         )
 
 
+# Public pages (home and privacy policy) for Google's OAuth consent screen. Static, no scripts,
+# nothing from the mailbox: only /mcp needs a token.
+PAGE_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "public, max-age=3600",
+}
+
+
+def add_site_routes(server) -> None:
+    site = files("safe_mail_mcp") / "site"
+    pages = {"/": "index.html", "/privacy": "privacy.html", "/privacy.html": "privacy.html"}
+    for path, name in pages.items():
+        html = (site / name).read_text(encoding="utf-8")
+
+        async def page(request: Request, html: str = html) -> HTMLResponse:
+            return HTMLResponse(html, headers=PAGE_HEADERS)
+
+        server.custom_route(path, methods=["GET", "HEAD"], name=f"page:{path}")(page)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     public = _env("EMAIL_MCP_PUBLIC_URL").rstrip("/")
@@ -106,9 +131,12 @@ def main() -> None:
 
     server = build_server(
         allow_write=allow_write,
-        auth=AuthSettings(issuer_url=issuer, resource_server_url=resource),
+        # JWTVerifier already checks the audience (client ID or this server's URL), so the SDK's own
+        # resource check stays off; set explicitly so an SDK upgrade does not change the default.
+        auth=AuthSettings(issuer_url=issuer, resource_server_url=resource, validate_token_resource=False),
         token_verifier=JWTVerifier(issuer, [client_id, resource, public], allowed, resource),
     )
+    add_site_routes(server)
     log.info("email-mcp remoto en %s (escritura %s)", resource, "habilitada" if allow_write else "deshabilitada")
     anyio.run(
         lambda: server.run_streamable_http_async(

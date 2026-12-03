@@ -24,15 +24,28 @@ cd "/home/obed/Projects/Email MCP" && uv run email-mcp status    # full_sync_don
 
 (Si prefieres no esperar, sáltate el índice en el paso 3: el Pi lo descargará solo, a ~4 correos/s.)
 
-## 2. Copiar el proyecto al Pi
+## 2. Clonar el proyecto en el Pi
 
-Desde el PC:
+En el Pi (el repo es público, no hace falta llave):
 
 ```bash
-cd "/home/obed/Projects/Email MCP"
-rsync -av --exclude .venv --exclude __pycache__ --exclude 'deploy/pi/*/data' --exclude '*.sqlite3*' \
-  ./ pi@192.168.50.201:~/email-mcp/
+git clone https://github.com/obeddiaz/safe-mail-mcp.git ~/email-mcp
 ```
+
+> **Si ya lo habías copiado con `rsync`**, convierte esa carpeta en un clon sin mover nada.
+> `.env` y `data/` están en `.gitignore`, así que git no los toca:
+>
+> ```bash
+> cd ~/email-mcp
+> ls -la deploy/pi/email-mcp/          # confirma que están .env y data/
+> git init -b main
+> git remote add origin https://github.com/obeddiaz/safe-mail-mcp.git
+> git fetch origin
+> git reset --hard origin/main         # el código queda igual a GitHub
+> git branch -u origin/main
+> git clean -nd                        # muestra lo que sobró de la copia vieja…
+> git clean -fd                        # …y lo borra (sin -x nunca toca .env ni data/)
+> ```
 
 ## 3. Copiar credenciales, token e índice
 
@@ -92,12 +105,17 @@ proxy_read_timeout 3600s;
 proxy_send_timeout 3600s;
 ```
 
-Prueba desde el PC (debe responder JSON y luego 401):
+Prueba desde el PC (JSON, luego 401, luego 200 y 200):
 
 ```bash
 curl -s https://mcp-obedcloud.duckdns.org/.well-known/oauth-protected-resource/mcp; echo
 curl -s -o /dev/null -w '%{http_code}\n' -X POST https://mcp-obedcloud.duckdns.org/mcp
+curl -s -o /dev/null -w '%{http_code}\n' https://mcp-obedcloud.duckdns.org/
+curl -s -o /dev/null -w '%{http_code}\n' https://mcp-obedcloud.duckdns.org/privacy
 ```
+
+`/` y `/privacy` son las páginas públicas (inicio y política de privacidad) que pide Google;
+las sirve el mismo contenedor. Solo `/mcp` exige token.
 
 ## 6. Agregar el conector en claude.ai
 
@@ -136,6 +154,28 @@ Para no tener dos índices distintos:
    Claude Desktop: el conector remoto ya aparece ahí.
 3. Opcional: borra `~/.config/email-mcp/index.sqlite3*` del PC (el token puedes conservarlo como respaldo).
 
+## 9. Pantalla de consentimiento de Google
+
+Para que el token de Gmail no caduque cada 7 días, la app debe estar **In production** (en *Testing*
+caduca). Google Cloud Console → **Google Auth Platform**:
+
+1. **Branding**
+   - Application home page: `https://mcp-obedcloud.duckdns.org/`
+   - Application privacy policy link: `https://mcp-obedcloud.duckdns.org/privacy`
+   - Authorized domains: `mcp-obedcloud.duckdns.org`
+2. **Audience** → *Publish app*. Al ser para uso propio no hace falta pasar la verificación: al
+   autorizar verás el aviso "Google hasn't verified this app" → *Advanced* → continuar.
+3. Vuelve a autorizar una vez (`email-mcp auth gmail` en el PC) y copia el token nuevo a `data/` en el
+   Pi, como en el paso 3.
+
+## 10. Actualizar
+
+```bash
+cd ~/email-mcp && git pull && cd deploy/pi/email-mcp && docker compose up -d --build
+```
+
+Los cambios de la base de datos (tablas o columnas nuevas) se aplican solos al arrancar.
+
 ---
 
 ## Seguridad
@@ -147,6 +187,7 @@ Para no tener dos índices distintos:
 | `ALLOWED_SUBJECTS` | Aunque alguien más tuviera cuenta en Pocket ID, el MCP lo rechaza |
 | Contenedor | Usuario sin privilegios, solo lectura, sin capacidades, sin puertos publicados |
 | `EMAIL_MCP_REMOTE_WRITE=false` | Opcional: en remoto solo buscar/estadísticas/planes |
+| Páginas públicas `/` y `/privacy` | HTML fijo sin scripts ni datos del buzón, con CSP `default-src 'none'` |
 | Botón de pánico | Revocar Gmail en https://myaccount.google.com/permissions · `docker compose down` |
 
 **Capa extra opcional:** en NPM, *Access Lists* permitiendo solo las IPs de salida de Anthropic
