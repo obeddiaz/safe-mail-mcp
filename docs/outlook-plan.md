@@ -16,7 +16,7 @@ principles and tools as Gmail. Written so each milestone can run in a fresh Clau
 | Milestone | State | Commit | Notes |
 |---|---|---|---|
 | M0 Provider layer | done | da83a50 | Gmail unchanged (tests untouched, real-index outputs identical) |
-| M1 Outlook login + Graph check | todo | | |
+| M1 Outlook login + Graph check | in progress | 4b06e33 | Code done; waiting for the owner's `auth outlook` + `outlook-check` output |
 | M2 Outlook sync, index_status, search | todo | | |
 | M3 sender_stats, rules preview, digest | todo | | |
 | M4 Changes: categories, archive, read; apply/undo | todo | | |
@@ -67,6 +67,25 @@ included); M3/M4 must replace that with the agreed behavior.
 
 Tests: `tests/test_providers.py` registers a fake second provider (`OtherProvider`) with monkeypatch;
 reuse it for Outlook-independent shared behavior.
+
+### M1 (2026-12-02) — sign-in, Graph client, check command (code done, results pending)
+
+- `outlook_auth.py`: `authorize()` (device code, always asks), `access_token()` (silent refresh; raises
+  `AuthRequired` with the command to run). Scopes in `config.OUTLOOK_SCOPES` are `User.Read`,
+  `Mail.ReadWrite`, `MailboxSettings.ReadWrite`: MSAL **refuses** `offline_access`/`openid`/`profile` in
+  the list and adds them itself. Cache: `<data>/outlook_token_cache.json`, 0600, written atomically,
+  covered by `*token*.json` in `.gitignore`/`.dockerignore`. Client id: env `OUTLOOK_CLIENT_ID` (the
+  owner's is in their `.env`, never in the repo).
+- `graph.py`: `GraphClient(token_fn)` with `get`, `pages` (follows `@odata.nextLink`; delta links with
+  `$skiptoken`/`$deltatoken` are allowed without `$select` because Graph keeps the select in the token),
+  `batch` (GETs, ≤20, retries only throttled items). `check_request` is the single guard for the
+  metadata-only rule. **No write methods yet**: M4 adds them (PATCH categories/isRead/importance, POST move
+  to Archive) and must keep them that narrow. `GraphError(status, code, message)` → readable ToolError.
+- `outlook_check.py`: the report for "Things to verify early". The no-ImmutableId comparison is the only
+  place that calls Graph without the client (a GET, on purpose).
+- Still to do in M1: the owner runs `safe-mail-mcp auth outlook` and `safe-mail-mcp outlook-check`
+  (PC: `OUTLOOK_CLIENT_ID=... uv run ...`; Pi: `docker compose exec email-mcp ...`) and pastes the output;
+  then record the answers here and correct the mapping table.
 
 ---
 

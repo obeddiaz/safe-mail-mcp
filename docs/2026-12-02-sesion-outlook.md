@@ -54,3 +54,26 @@ a ambos correos o solo a uno:
   una copia con el nombre nuevo solo para Outlook, llamada p. ej. `Promos (outlook)` (los nombres de
   regla no se repiten; se puede cambiar).
 - `undo_action` lo revierte todo junto. Si la regla ya era de una sola cuenta, no se pregunta nada.
+
+## M1: inicio de sesión de Outlook y comprobaciones de Graph (commit 4b06e33, en curso)
+
+### Qué cambió
+
+- `safe-mail-mcp auth outlook`: inicio de sesión con código de dispositivo (muestra una URL y un código
+  que se escriben en cualquier dispositivo; funciona dentro de `docker compose exec`). La sesión se
+  guarda en `outlook_token_cache.json` dentro de la carpeta de datos, con permisos 0600, y se renueva
+  sola. Si caduca, el error dice qué comando ejecutar.
+- El Client ID de la app de Entra va en la variable `OUTLOOK_CLIENT_ID` (añadida a `.env.example`), no
+  en el repositorio.
+- Cliente de Microsoft Graph que **no puede** pedir contenido: toda petición de mensajes lleva `$select`
+  explícito sin cuerpo, vista previa ni adjuntos (se rechaza antes de llegar a la red), siempre con IDs
+  inmutables, con esperas ante limitación (429/503) y lotes `$batch` de 20. Por ahora solo lee.
+- `safe-mail-mcp outlook-check`: comprobaciones de solo lectura que responden la lista "Things to verify
+  early" con recuentos y formatos, sin asuntos, remitentes, direcciones ni nombres de carpetas o
+  categorías.
+- 27 tests nuevos con MSAL y HTTP simulados (230 en total).
+
+### Pendiente
+
+- Que el dueño ejecute `auth outlook` y `outlook-check` y pegue el resultado; registrar las respuestas
+  en el plan y corregir la tabla de equivalencias Gmail → Outlook si hace falta.
