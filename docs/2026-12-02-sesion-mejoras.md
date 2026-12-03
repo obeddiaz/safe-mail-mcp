@@ -108,6 +108,16 @@ pendiente. El detalle técnico de cada paso está en su commit (`git show <commi
   cambiar con `EMAIL_MCP_GMAIL_ACCOUNT`.
 - Los correos en Spam o Papelera enlazan a esa carpeta.
 
+### Paso 9: resumen (`<commit9>`)
+- `digest(since, labels, per_label, advance, sync)`: correos nuevos en Jobs/Recruiters, Security,
+  Finance y Review, con una línea por correo (● si no está leído, fecha, remitente, asunto y enlace a
+  Gmail). Pensado para una tarea programada. No cambia nada en Gmail.
+- "Nuevo" significa "no mostrado antes": un correo que recibe la etiqueta tarde (por ejemplo, al
+  aplicar las reglas) aparece igual, una sola vez.
+- El primer resumen cubre las últimas 24 horas; los siguientes nunca miran antes de ese momento.
+- `since="24h"`, `"7d"` o una fecha dan una ventana fija; `advance=false` permite mirar sin marcar
+  nada como visto.
+
 ### Documentación
 - `README.md`: qué hace el servidor, sus principios, todas las herramientas, instalación, línea de
   comandos y desarrollo.
@@ -116,13 +126,12 @@ pendiente. El detalle técnico de cada paso está en su commit (`git show <commi
 ### Paso 5: errores claros y filtro "sin etiquetas"
 - Quedó cubierto en los pasos 0 (errores) y 1 (`no_user_labels`).
 
-## Pendiente
+## Pasos descartados
 
-| Paso | Qué cubrirá |
+| Paso | Motivo |
 |---|---|
-| 9. Resumen | `digest(since)`: correos nuevos en Jobs/Recruiters, Security, Finance y Review desde la última revisión, compacto para una tarea programada. |
-| ~~7. Desuscribirse~~ | Descartado. |
-| ~~8. Papelera~~ | Descartado. |
+| ~~7. Desuscribirse~~ | Decisión del usuario. |
+| ~~8. Papelera~~ | Decisión del usuario: nada destructivo. |
 
 ## Cómo desplegar estos cambios en el Pi
 

@@ -51,6 +51,12 @@ Gmail API ──(metadata only)──▶ local SQLite index ◀── MCP tools 
 | `list_actions(limit)` | Applied actions, to review or undo. |
 | `gmail_sync()` | Pulls recent changes from Gmail into the index (does not change Gmail). |
 
+### Digest
+
+| Tool | What it does |
+|---|---|
+| `digest(since, labels, per_label, advance, sync)` | Compact list of new mail in the labels that matter (default Jobs/Recruiters, Security, Finance, Review), one line per message with a Gmail link. Made for a scheduled task. `since="last_check"` shows each message once, even if its label arrived late; `"24h"`, `"7d"` or a date give a fixed window; `advance=false` peeks without marking as seen. Never changes Gmail. |
+
 ### Changing labels on messages
 
 | Tool | What it does |
