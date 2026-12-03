@@ -132,6 +132,21 @@ Los cambios de M2 están **sin commit**, listos para revisar.
   la página de privacidad debe seguir a lo que hace el código, y lo que queda pendiente.
 - **Plan terminado** (M0–M6).
 
+## Corrección: ids de `$batch` que solo difieren en mayúsculas
+
+- **Qué pasó.** Al fusionar Bancomer en Bancos (Outlook), `apply_action` falló con "Request Id … has to be
+  unique in a batch": se movieron 242 de 350 correos y no quedó acción para deshacer.
+- **Causa confirmada.** Dentro de un `$batch`, el servidor usaba el id del correo como id de cada petición.
+  Microsoft compara esos ids sin distinguir mayúsculas, y en Bancomer había 3 pares de correos distintos
+  cuyos ids solo difieren en eso. No eran duplicados en el índice ni un problema de la consulta.
+- **Arreglo.** Ids de petición "1".."20" dentro de cada lote (y repetidos enviados una sola vez). Si
+  Microsoft rechaza un lote entero, sus correos cuentan como fallidos con el motivo y los demás lotes
+  siguen. La acción se registra con lo que sí cambió (deshacer funciona) y el índice queda igual que el
+  buzón. Un plan con fallos se puede volver a aplicar: solo intenta lo que falta.
+- **Aviso en `merge_labels`.** La vista previa ahora dice cuántos avisos de seguridad o códigos se van a
+  mover, con ejemplos. No se bloquean: la fusión solo mueve correo que ya estaba archivado.
+- **Tests.** 6 nuevos (317 en total).
+
 ## Pendiente (después de M5)
 
 - El dueño prueba con UNA regla (pasos en el mensaje final) y con UN correo (M4).

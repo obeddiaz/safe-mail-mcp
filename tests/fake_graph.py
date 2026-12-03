@@ -61,6 +61,7 @@ class FakeOutlook:
         self.throttle_once: set[str] = set()
         self._new_ids = itertools.count(1)
         self.rules: dict[str, dict] = {}      # inbox messageRules by id
+        self.reject_batches_with: set[str] = set()  # a $batch with a write to one of these ids is refused whole
         for wk, name in (("inbox", "Inbox"), ("sentitems", "Sent Items"), ("drafts", "Drafts"),
                          ("junkemail", "Junk Email"), ("deleteditems", "Deleted Items"), ("archive", "Archive"),
                          ("searchfolders", "Search Folders")):
@@ -123,6 +124,16 @@ class FakeOutlook:
         if method == "POST" and url == BASE + "/$batch":
             out = []
             assert len(json["requests"]) <= graph.MAX_BATCH
+            # Like Graph: request ids must be unique in a batch, compared without regard to case.
+            seen = set()
+            for req in json["requests"]:
+                if req["id"].lower() in seen:
+                    return Resp(400, {"error": {"code": "BadRequest",
+                                                "message": f"Request Id {req['id']} has to be unique in a batch."}})
+                seen.add(req["id"].lower())
+            if any(req["method"] != "GET" and req["url"].split("?")[0].split("/")[3] in self.reject_batches_with
+                   for req in json["requests"] if req["url"].startswith("/me/messages/")):
+                return Resp(400, {"error": {"code": "BadRequest", "message": "batch refused by the fake"}})
             for req in json["requests"]:
                 assert 'IdType="ImmutableId"' in req["headers"]["Prefer"]
                 if req["method"] == "GET":

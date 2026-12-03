@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime
 from typing import Annotated, Literal
 
+import requests
 from googleapiclient.errors import HttpError
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -137,6 +138,8 @@ def _apply_label_groups(svc, con, groups: list[dict], prov: providers.Provider) 
     touched_total = unchanged = 0
     failed_all: dict[str, str] = {}
     for g in groups:
+        prov.check_change(g["add"], g["remove"])   # nothing is written if one group can never be done
+    for g in groups:
         add, rem = g["add"], g["remove"]
         current = store.get_labels_of(con, prov.account, g["ids"])
         ids = [i for i in g["ids"] if i in current]  # drop messages that no longer exist
@@ -149,7 +152,14 @@ def _apply_label_groups(svc, con, groups: list[dict], prov: providers.Provider) 
         touched: set[str] = {i for i in ids if set(add) - current[i] or set(rem) & current[i]}
         failed: dict[str, str] = {}
         if touched:
-            failed = prov.modify(svc, sorted(touched), add, rem) or {}
+            try:
+                failed = prov.modify(svc, sorted(touched), add, rem) or {}
+            except (graph.GraphError, requests.RequestException) as e:
+                if not prov.one_folder:
+                    raise
+                # Outlook writes per batch: whatever this group did not confirm counts as failed, and the
+                # groups already done stay recorded (so undo works and the index matches the mailbox).
+                failed = {i: clean(str(e), 200) for i in touched}
         done = sorted(touched - set(failed))
         for lbl in add:
             changes["add"].setdefault(lbl, []).extend(i for i in done if lbl not in current[i])
@@ -470,6 +480,9 @@ def apply_action(plan_id: str) -> dict:
         return _apply_outlook_rule_plan(svc, con, plan, prov)
     if plan["kind"] != "labels":
         raise ValueError(f"Unknown plan kind '{plan['kind']}'.")
+    # A plan with failures stays open: applying it again retries only what is not done yet (what already
+    # changed counts as already_in_target_state), and things done once (rule renames) are not repeated.
+    first_run = not con.execute("SELECT 1 FROM actions WHERE plan_id=?", (plan_id,)).fetchone()
     changes, touched, unchanged, failed = _apply_label_groups(svc, con, _plan_groups(plan), prov)
     meta = store.loads(plan["meta"]) if plan["meta"] else {}
     for oa, groups in (meta.get("other") or {}).items():
@@ -480,7 +493,7 @@ def apply_action(plan_id: str) -> dict:
         touched += otouched
         unchanged += ounchanged
         failed.update(ofailed)
-    if meta.get("rule_label_renames"):
+    if meta.get("rule_label_renames") and first_run:
         # merge_labels: rules that used the old label now use the new one (reverted by undo).
         changes["rules"] = rules.apply_label_renames(con, meta["rule_label_renames"], prov.account,
                                                      meta.get("rules_scope"), meta.get("rule_copy_names"))
@@ -489,7 +502,8 @@ def apply_action(plan_id: str) -> dict:
         key = providers.account_key(prov.account, "rules.cursor")
         prev = int(store.get_state(con, key, 0))
         store.set_state(con, key, max(prev, meta["rules_cursor"]))
-    con.execute("UPDATE plans SET applied=1 WHERE id=?", (plan_id,))
+    if not failed:
+        con.execute("UPDATE plans SET applied=1 WHERE id=?", (plan_id,))
     cur = con.execute(
         "INSERT INTO actions(plan_id,ts,account,description,changes) VALUES(?,?,?,?,?)",
         (plan_id, int(time.time()), prov.account, plan["description"], store.dumps(changes)),
@@ -498,6 +512,8 @@ def apply_action(plan_id: str) -> dict:
     out = {"action_id": cur.lastrowid, "messages_changed": touched, "already_in_target_state": unchanged}
     if failed:
         out["failed"] = _failed_summary(failed)
+        out["retry"] = (f"apply_action('{plan_id}') again retries only the failed messages (within 24 h of the "
+                        "preview); each run is its own action for undo_action.")
     if changes.get("rules", {}).get("changed"):
         out["rules_updated"] = changes["rules"]["changed"]
     if changes.get("rules", {}).get("split"):
@@ -510,7 +526,7 @@ def _failed_summary(failed: dict[str, str]) -> dict:
     were and are not in the action, so undo never touches them."""
     reasons = Counter(clean(r, 200) for r in failed.values())
     return {"count": len(failed), "reasons": dict(reasons.most_common(5)), "ids": sorted(failed)[:10],
-            "note": "These messages were not changed; preview again to retry them."}
+            "note": "These messages were not changed and are not part of this action."}
 
 
 def list_actions(limit: int = 20, account: AccountArg | None = None) -> dict:
@@ -1014,6 +1030,24 @@ def _merge_groups(con, prov: providers.Provider, sid: str, tid: str) -> list[dic
     return [{"ids": ids, "add": [tid], "remove": [sid]}] if ids else []
 
 
+def _security_notice(con, account: str, ids: list[str]) -> dict | None:
+    """Messages among `ids` whose subject looks like a security notice or a login code. merge_labels does
+    not hold them back (they are already filed, not in the inbox), but the preview says so."""
+    hits = []
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        q = f"SELECT date, from_addr, subject FROM messages WHERE account=? AND id IN ({','.join('?' * len(part))})"
+        hits += [r for r in con.execute(q, [account, *part]) if rules._GUARD.search(r["subject"] or "")]
+    if not hits:
+        return None
+    hits.sort(key=lambda r: -r["date"])
+    return {"count": len(hits),
+            "examples": [f"{datetime.fromtimestamp(r['date']):%Y-%m-%d} {r['from_addr']} | {clean(r['subject'], 70)}"
+                         for r in hits[:3]],
+            "note": "These look like security notices or login codes. They move too: a merge only moves mail "
+                    "that is already filed, so nothing leaves the inbox. Tell the user before applying."}
+
+
 def merge_labels(source: str, target: str, account: AccountArg = "gmail", rules_scope: RulesScope = None,
                  rule_copy_names: CopyNames = None) -> dict:
     """PREVIEW of moving every message from one label to another (both by name or id): adds `target`
@@ -1071,6 +1105,9 @@ def merge_labels(source: str, target: str, account: AccountArg = "gmail", rules_
         out["also_merged_in"] = {oa: sum(len(g["ids"]) for g in og) for oa, og in other.items()}
     if skipped_other:
         out["other_mailboxes_unchanged"] = skipped_other
+    notice = _security_notice(con, a, [i for g in groups for i in g["ids"]])
+    if notice:
+        out["security_notices_included"] = notice
     if sub:
         out["sublabels_not_included"] = sub
     return out

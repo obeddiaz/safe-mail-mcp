@@ -50,7 +50,10 @@ Outlook is the second provider (plan: [`docs/outlook-plan.md`](docs/outlook-plan
 except the Gmail-only ones (`gmail_sync`, `export_filters_xml`, `create_gmail_filter`) and the
 Outlook-only ones (`outlook_rules_report`, `create_outlook_rule`) takes
 `account="outlook"`. Changes go through Microsoft Graph in `$batch` requests of at most 20; a message
-that fails is reported (`failed`) and left out of the action, so undo never touches it. In Outlook a label is a **folder**: custom folders are the user
+that fails is reported (`failed`) and left out of the action, so undo never touches it; applying the
+same plan again retries only the failed ones (what already moved counts as `already_in_target_state`).
+`merge_labels` points out security notices and login codes among the messages it moves
+(`security_notices_included`): they are already filed, so nothing leaves the inbox. In Outlook a label is a **folder**: custom folders are the user
 labels (ids `Folder:<id>`, names are the folder path like `Parent/Child`), Inbox/Sent Items/Drafts/Junk
 Email/Deleted Items map to `INBOX`/`SENT`/`DRAFT`/`SPAM`/`TRASH` (sub-folders of Junk and Deleted Items
 carry `SPAM`/`TRASH` too), Archive is `ARCHIVE`; unread is `UNREAD`, high importance `IMPORTANT`,

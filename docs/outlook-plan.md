@@ -312,6 +312,30 @@ it shows in Outlook web (Settings → Mail → Rules).
   Outlook setup. CLAUDE.md: privacy page must follow what the code selects/stores/writes, plan finished
   and its open items, Outlook commands and deployment facts.
 
+### After M6 (2026-12-03) — fix: `$batch` ids that differ only in case
+
+Bug seen by the owner: `merge_labels("Bancomer", "Bancos", account="outlook")` failed in `apply_action` with
+"Request Id … has to be unique in a batch": 242 of 350 messages moved, no action recorded.
+
+Cause (confirmed on the real index, read-only): the request id inside `$batch` was the message id, and
+**Graph compares batch request ids without regard to case**, while Outlook immutable ids are case-sensitive.
+Bancomer had 3 pairs of different messages whose ids differ only in case (e.g. `…jKswAA` / `…jKSwAA`).
+Not a duplicate in the index (PK `(account, id)`) nor a JOIN (merge reads one table). The 400 refused the
+whole batch, the exception aborted apply after earlier batches had moved, so nothing was recorded. The same
+latent bug existed in the sync's removal verification (`batch` of GETs by message id).
+
+Fix: `_run_batch` uses request ids "1".."20" mapped back to the caller's keys; `batch`/`write_batch` send a
+repeated id once; `write_batch` turns a batch refused as a whole (or a network error) into per-item
+failures. `_apply_label_groups` validates every group first (`Provider.check_change`), records what
+changed even if a group fails (Outlook), and a plan with failures stays open so applying it again retries
+only the rest (new action each time; merge rule renames only on the first run). `merge_labels` previews
+list security notices/codes among the moved messages (`security_notices_included`) instead of holding them
+back: a merge only moves mail that is already filed. The fake Graph now refuses case-insensitively repeated
+batch ids, like Graph.
+
+For the owner: the 242 already moved have no action (cannot be undone with `undo_action`); a new
+`merge_labels("Bancomer", "Bancos", account="outlook")` moves only what is left.
+
 ---
 
 ## Decisions (agreed or recommended)

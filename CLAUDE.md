@@ -41,7 +41,7 @@ descriptions are in English; the deployment guides (`deploy/pi/*.md`) and sessio
 | `src/safe_mail_mcp/providers.py` | `Provider` interface, registry `PROVIDERS` / `get(account)`, `Account` Literal (tool param), `GmailProvider`, Gmail links, `account_key` |
 | `src/safe_mail_mcp/errors.py` | `AuthRequired`, `SyncBusy` shared by providers (`gmail.AuthRequired` is the same class) |
 | `src/safe_mail_mcp/outlook_auth.py` | Outlook sign-in (MSAL public client, consumers authority, device code); cache `outlook_token_cache.json` 0600 in the data dir; `OUTLOOK_CLIENT_ID` env |
-| `src/safe_mail_mcp/graph.py` | Graph client: `check_request` refuses message requests without `$select` or with body/bodyPreview/uniqueBody/attachments/`$expand`/`$value`; always `Prefer: IdType="ImmutableId"`; 429/503/504 retry; `$batch` ≤20. Writes are a closed list in `check_write`: message `isRead`/`importance`, move (never to Deleted Items/Junk/Sent/Drafts/Outbox), create/rename a folder, create an inbox rule (actions: move/markAsRead/markImportance/stopProcessingRules only), DELETE only of an inbox rule (undo of one this server created); message writes carry `$select=id,parentFolderId` + `return=minimal` |
+| `src/safe_mail_mcp/graph.py` | Graph client: `check_request` refuses message requests without `$select` or with body/bodyPreview/uniqueBody/attachments/`$expand`/`$value`; always `Prefer: IdType="ImmutableId"`; 429/503/504 retry; `$batch` ≤20 with request ids "1".."20" mapped to the caller's keys (Graph compares batch ids case-insensitively and Outlook ids can differ only in case), repeated ids sent once; `write_batch` turns a batch refused as a whole into per-item failures. Writes are a closed list in `check_write`: message `isRead`/`importance`, move (never to Deleted Items/Junk/Sent/Drafts/Outbox), create/rename a folder, create an inbox rule (actions: move/markAsRead/markImportance/stopProcessingRules only), DELETE only of an inbox rule (undo of one this server created); message writes carry `$select=id,parentFolderId` + `return=minimal` |
 | `src/safe_mail_mcp/outlook.py` | Outlook sync: folders → labels (names from the Inbox down), per-folder delta (`outlook.delta` state, resumable), removals verified with Graph before deleting (moves never delete); `write_*` changes (moves, read, importance, create/rename folder) |
 | `src/safe_mail_mcp/headers.py` | Header signals (List-Unsubscribe, List-Id, bulk, spf/dkim/dmarc) shared by Gmail and Outlook |
 | `src/safe_mail_mcp/outlook_check.py` | `safe-mail-mcp outlook-check`: read-only report (counts/formats only) |
@@ -74,7 +74,9 @@ Key data model facts:
   `Provider.settle(current, add, rem)` turns label changes into that move (so Outlook plans carry
   `ARCHIVE` / `Folder:*` add+remove pairs). Rules and `preview_action` go through it; Gmail's is a no-op.
   `Provider.modify` may return `{id: reason}` for messages that failed: they are left out of the action
-  (undo never touches them) and reported. Outlook undo moves each message back only if it is still where
+  (undo never touches them) and reported. A plan with failures stays open (`applied=0`): applying it again
+  retries only what is left and records a new action; rule renames of a merge run only on the first apply.
+  `Provider.check_change` validates every group before anything is written. Outlook undo moves each message back only if it is still where
   the action left it.
 - Rules shared by both accounts: `rename_label`/`merge_labels` ask (`rules_scope` 'both' | 'this') when a
   rule using the label also runs on another synced account; `rules.apply_label_renames` /

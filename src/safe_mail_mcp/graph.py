@@ -213,15 +213,16 @@ class GraphClient:
 
     def batch(self, items: list[dict]) -> dict[str, dict]:
         """Runs GET requests through $batch, at most 20 per call. items: {"id", "url", "select"?}
-        (url relative to v1.0). Returns id -> {"status", "body"}; throttled ones are retried."""
+        (url relative to v1.0). Returns id -> {"status", "body"}; throttled ones are retried.
+        A repeated id is sent once. A batch Graph refuses as a whole raises GraphError."""
         reqs = []
-        for it in items:
+        for it in _unique(items):
             url = it["url"]
             if it.get("select"):
                 url += ("&" if "?" in url else "?") + "$select=" + ",".join(it["select"])
             check_request("/" + url.lstrip("/"))
-            reqs.append({"id": str(it["id"]), "method": "GET", "url": "/" + url.lstrip("/"),
-                         "headers": {"Prefer": IMMUTABLE}})
+            reqs.append((str(it["id"]), {"method": "GET", "url": "/" + url.lstrip("/"),
+                                         "headers": {"Prefer": IMMUTABLE}}))
         return self._run_batch(reqs)
 
     # ---------------------------------------------------------------- writes (closed list)
@@ -235,40 +236,72 @@ class GraphClient:
 
     def write_batch(self, items: list[dict]) -> dict[str, dict]:
         """Writes through $batch, at most 20 per call. items: {"id", "method", "url", "body"}. Every
-        item is checked before anything is sent. Returns id -> {"status", "error"?}: the answer's body
-        is not kept (only a failure's code and message)."""
+        item is checked before anything is sent; a repeated id is sent once. Returns
+        id -> {"status", "error"?} for every item: the answer's body is not kept (only a failure's code
+        and message). A batch Graph refuses as a whole (or a network error) marks each of its items as
+        failed instead of raising, so the batches before and after it still count."""
         reqs = []
-        for it in items:
+        for it in _unique(items):
             check_write(it["method"], it["url"], it["body"])
-            reqs.append({"id": str(it["id"]), "method": it["method"], "url": _write_url(it["url"]),
-                         "body": it["body"], "headers": {"Prefer": f"{IMMUTABLE}, return=minimal",
-                                                         "Content-Type": "application/json"}})
+            reqs.append((str(it["id"]), {"method": it["method"], "url": _write_url(it["url"]), "body": it["body"],
+                                         "headers": {"Prefer": f"{IMMUTABLE}, return=minimal",
+                                                     "Content-Type": "application/json"}}))
         out = {}
-        for rid, r in self._run_batch(reqs).items():
+        for key, r in self._run_batch(reqs, tolerate=True).items():
             item = {"status": r["status"]}
             if r["status"] >= 400:
                 item["error"] = str(_error_from(r["status"], r["body"]))
-            out[rid] = item
+            out[key] = item
         return out
 
-    def _run_batch(self, reqs: list[dict]) -> dict[str, dict]:
+    def _run_batch(self, reqs: list[tuple[str, dict]], tolerate: bool = False) -> dict[str, dict]:
+        """reqs: (caller's key, request without id). Inside each $batch the request ids are "1".."20"
+        and mapped back to the keys: Graph compares request ids without regard to case, and two Outlook
+        message ids can differ only in case."""
         out: dict[str, dict] = {}
         for i in range(0, len(reqs), MAX_BATCH):
-            pending = reqs[i:i + MAX_BATCH]
+            chunk = reqs[i:i + MAX_BATCH]
+            key_of = {str(n): key for n, (key, _) in enumerate(chunk, 1)}
+            pending = [{"id": str(n), **req} for n, (_, req) in enumerate(chunk, 1)]
             for attempt in range(TRIES):
-                body = self._send("POST", BASE + "/$batch", json={"requests": pending})
+                try:
+                    body = self._send("POST", BASE + "/$batch", json={"requests": pending})
+                except (GraphError, requests.RequestException) as e:
+                    if not tolerate:
+                        raise
+                    status = e.status if isinstance(e, GraphError) else 0
+                    err = {"error": {"code": getattr(e, "code", "") or type(e).__name__,
+                                     "message": getattr(e, "message", "") or clean(str(e), 200)}}
+                    self._log(f"Graph refused a whole batch of {len(pending)}: {clean(str(e), 200)}")
+                    for r in pending:
+                        out[key_of[r["id"]]] = {"status": status or 599, "body": err}
+                    break
                 retry, wait = [], 0.0
                 by_id = {r["id"]: r for r in pending}
                 for resp in body.get("responses", []):
+                    rid = str(resp.get("id"))
+                    if rid not in by_id:
+                        continue
                     status = int(resp.get("status", 0))
                     if status in RETRY_STATUS and attempt < TRIES - 1:
-                        retry.append(by_id[resp["id"]])
+                        retry.append(by_id[rid])
                         wait = max(wait, _wait(resp.get("headers"), attempt))
                     else:
-                        out[resp["id"]] = {"status": status, "body": resp.get("body") or {}}
+                        out[key_of[rid]] = {"status": status, "body": resp.get("body") or {}}
                 if not retry:
                     break
                 self._log(f"Graph throttled {len(retry)} request(s) in a batch; waiting {wait:.0f}s")
                 time.sleep(wait)
                 pending = retry
         return out
+
+
+def _unique(items: list[dict]) -> list[dict]:
+    """The items with a repeated id left out (the first one stays)."""
+    seen: set[str] = set()
+    out = []
+    for it in items:
+        if str(it["id"]) not in seen:
+            seen.add(str(it["id"]))
+            out.append(it)
+    return out

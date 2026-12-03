@@ -249,7 +249,8 @@ def test_batch_sends_at_most_20_and_retries_only_throttled_items(sleeps):
     assert sizes == [20, 1, 20, 5] and sleeps == [2.0]
     inner = s.calls[0]["json"]["requests"][0]
     assert s.calls[0]["url"] == "https://graph.microsoft.com/v1.0/$batch" and s.calls[0]["method"] == "POST"
-    assert inner == {"id": "0", "method": "GET", "url": "/me/messages/m0?$select=id",
+    # Request ids inside a $batch are "1".."20", mapped back to the caller's keys (here 0..44).
+    assert inner == {"id": "1", "method": "GET", "url": "/me/messages/m0?$select=id",
                      "headers": {"Prefer": 'IdType="ImmutableId"'}}
 
 

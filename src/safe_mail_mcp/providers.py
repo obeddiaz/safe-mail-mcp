@@ -115,6 +115,10 @@ class Provider:
     def after_change(self, con, ids: list[str], add, remove) -> None:
         """Index bookkeeping after a change that reached the mailbox (besides the labels column)."""
 
+    def check_change(self, add, remove) -> None:
+        """Raises ValueError if this change can never be made; called for every group of a plan before
+        anything is written, so a plan is not left half applied by a change it could not make anyway."""
+
     def sync_labels(self, client, con) -> None:
         self._unsupported("refresh its labels")
 
@@ -316,7 +320,8 @@ class OutlookProvider(Provider):
                              "(unknown, or inside Junk Email / Deleted Items); sync and preview again.")
         return fid
 
-    def modify(self, client, ids, add, remove):
+    def check_change(self, add, remove) -> str | None:
+        """Validates a change and returns the Graph destination of its move (None if it does not move)."""
         add, remove = set(add), set(remove)
         targets = self.folders_in(add)
         if len(targets) > 1:
@@ -327,9 +332,13 @@ class OutlookProvider(Provider):
         unknown = flags - {"UNREAD", "IMPORTANT"}
         if unknown:
             raise ValueError(f"Outlook cannot change {sorted(unknown)}: only folders, read state and importance.")
+        return self._destination(targets[0]) if targets else None
+
+    def modify(self, client, ids, add, remove):
+        dest = self.check_change(add, remove)
+        add, remove = set(add), set(remove)
         is_read = False if "UNREAD" in add else True if "UNREAD" in remove else None
         importance = "high" if "IMPORTANT" in add else "normal" if "IMPORTANT" in remove else None
-        dest = self._destination(targets[0]) if targets else None
         return outlook.write_messages(client, list(ids), destination=dest, is_read=is_read, importance=importance)
 
     def after_change(self, con, ids, add, remove) -> None:

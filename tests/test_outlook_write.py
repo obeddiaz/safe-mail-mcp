@@ -312,3 +312,99 @@ def test_rules_limited_to_one_account_need_no_question(con, shared, fake):
                                accounts=["gmail"]))
     p = server.rename_label("Promos", "Deals")
     assert p["plan_id"] and p["rules_updated"] == ["Shop"]
+
+
+# ---------------------------------------------------------------- $batch request ids and whole-batch failures
+
+def test_ids_that_differ_only_in_case_go_in_one_batch(con, box):
+    # Outlook ids are case-sensitive, but Graph compares $batch request ids without regard to case.
+    a, b = "AAkALgAA-x-jKswAA", "AAkALgAA-x-jKSwAA"
+    for mid in (a, b, "m1"):
+        box.add(mid)
+    sync(box, con)
+    res = server.apply_action(server.preview_action(Filters(ids=[a, b, "m1"]), add_labels=["Promos"],
+                                                    account=A)["plan_id"])
+    assert res["messages_changed"] == 3 and "failed" not in res
+    assert all(box.msgs[m]["parentFolderId"] == "F-promo" for m in (a, b, "m1"))
+    batch = [c for c in box.calls if c["url"].endswith("$batch") and c["json"]["requests"][0]["method"] == "POST"][0]
+    assert [r["id"] for r in batch["json"]["requests"]] == ["1", "2", "3"]
+
+
+def test_a_repeated_id_in_a_plan_is_written_once(con, box):
+    box.add("m1")
+    box.add("m2")
+    sync(box, con)
+    plan_id = server._create_plan(con, "dup", [{"ids": ["m1", "m1", "m2"], "add": ["Folder:F-promo"],
+                                                "remove": ["INBOX"]}], account=A)
+    res = server.apply_action(plan_id)
+    assert res["messages_changed"] == 2 and "failed" not in res
+    assert len(moves(box)) == 2
+    got = box.client().write_batch([{"id": "m1", "method": "PATCH", "url": "me/messages/m1", "body": {"isRead": True}}] * 3)
+    assert list(got) == ["m1"] and len([w for w in box.writes if w[0] == "PATCH"]) == 1
+
+
+@pytest.fixture
+def half_applied(con, box):
+    """45 inbox messages; the $batch holding m20..m39 is refused as a whole on the first apply."""
+    ids = [f"m{i:02d}" for i in range(45)]
+    for i in ids:
+        box.add(i)
+    sync(box, con)
+    plan_id = server.preview_action(Filters(ids=ids), add_labels=["Promos"], account=A)["plan_id"]
+    box.reject_batches_with = {"m25"}
+    first = server.apply_action(plan_id)
+    return box, ids, plan_id, first
+
+
+def test_a_refused_batch_is_reported_and_the_rest_is_recorded(con, half_applied):
+    box, ids, plan_id, res = half_applied
+    assert res["action_id"] and res["messages_changed"] == 25
+    assert res["failed"]["count"] == 20 and "batch refused by the fake" in next(iter(res["failed"]["reasons"]))
+    assert "retry" in res
+    moved = [i for i in ids if box.msgs[i]["parentFolderId"] == "F-promo"]
+    assert len(moved) == 25 and all(not ("20" <= i[1:] <= "39") for i in moved)
+    # The index matches the mailbox: moved ones in Promos, the refused ones still in the inbox.
+    assert labels(con, "m00") == {"Folder:F-promo", "UNREAD"} and labels(con, "m25") == {"INBOX", "UNREAD"}
+    assert con.execute("SELECT applied FROM plans WHERE id=?", (plan_id,)).fetchone()[0] == 0
+
+
+def test_reapplying_a_half_applied_plan_only_does_the_rest(con, half_applied):
+    box, ids, plan_id, first = half_applied
+    box.reject_batches_with = set()
+    n_moves = len(moves(box))
+    again = server.apply_action(plan_id)
+    assert again["messages_changed"] == 20 and again["already_in_target_state"] == 25 and "failed" not in again
+    assert len(moves(box)) == n_moves + 20
+    assert all(box.msgs[i]["parentFolderId"] == "F-promo" for i in ids)
+    with pytest.raises(ValueError, match="ya se aplicó"):
+        server.apply_action(plan_id)
+    # Each run is its own action: undoing the first one brings back only its 25 messages.
+    undo = server.undo_action(first["action_id"])
+    assert undo["label_changes_reverted"] == 25
+    back = [i for i in ids if box.msgs[i]["parentFolderId"] == "F-inbox"]
+    assert len(back) == 25 and all(not ("20" <= i[1:] <= "39") for i in back)
+
+
+def test_a_new_plan_after_a_partial_merge_moves_only_what_is_left(con, box):
+    for i in range(30):
+        box.add(f"b{i:02d}", folder="F-promo")
+    sync(box, con)
+    box.reject_batches_with = {"b25"}
+    res = server.apply_action(server.merge_labels("Promos", "Jobs", account=A)["plan_id"])
+    assert res["messages_changed"] == 20 and res["failed"]["count"] == 10
+    box.reject_batches_with = set()
+    p = server.merge_labels("Promos", "Jobs", account=A)
+    assert p["messages"] == 10
+    assert server.apply_action(p["plan_id"])["messages_changed"] == 10
+    assert all(m["parentFolderId"] == "F-jobs" for m in box.msgs.values())
+
+
+def test_merge_preview_points_out_security_notices(con, box):
+    box.add("s1", folder="F-promo", subject="Your verification code is 123456")
+    box.add("s2", folder="F-promo", subject="New sign-in to your account")
+    box.add("n1", folder="F-promo", subject="Weekly deals")
+    sync(box, con)
+    p = server.merge_labels("Promos", "Jobs", account=A)
+    notice = p["security_notices_included"]
+    assert notice["count"] == 2 and len(notice["examples"]) == 2 and "nothing leaves the inbox" in notice["note"]
+    assert p["messages"] == 3   # they are not held back
