@@ -2,7 +2,7 @@
 
 Metadata-only MCP server for organizing Gmail with Claude: rules, labels, Gmail filters and cleanup.
 Every change is previewed, confirmed and undoable. It never reads message bodies and never sends mail.
-Outlook (outlook.com) is being added: its mailbox is indexed, searchable and covered by the read tools (stats, rules preview, digest); changes come later.
+Outlook (outlook.com) works too: indexed, searchable, and organized with the same preview → apply → undo flow (folders as labels).
 
 It is a personal tool: one person runs it against their own mailbox, either locally (stdio) or on a
 small home server (Raspberry Pi) reachable from claude.ai over HTTPS with OAuth.
@@ -45,17 +45,23 @@ without it behave as always) or `"outlook"`. `index_status()` without `account` 
 `list_actions(account)` can filter by account. `apply_action` and `undo_action` take the account from
 the plan or action. Each provider (`providers.py`) writes the same system label ids (`INBOX`, `UNREAD`,
 `SENT`, `DRAFT`, `SPAM`, `TRASH`, `IMPORTANT`) into the index, so filters, rules and the digest are shared.
-Outlook is the second provider (plan: [`docs/outlook-plan.md`](docs/outlook-plan.md)). Reading works
-(`index_status`, `search`, `list_labels`, `sender_stats`, `describe_rules`, `run_rules` and
-`preview_action` as previews, `digest`); applying a plan to the Outlook mailbox refuses with a clear
-error until changes are implemented. In Outlook a label is a **folder**: custom folders are the user
+Outlook is the second provider (plan: [`docs/outlook-plan.md`](docs/outlook-plan.md)). Every tool
+except the Gmail-only ones (`gmail_sync`, `export_filters_xml`, `create_gmail_filter`) takes
+`account="outlook"`. Changes go through Microsoft Graph in `$batch` requests of at most 20; a message
+that fails is reported (`failed`) and left out of the action, so undo never touches it. In Outlook a label is a **folder**: custom folders are the user
 labels (ids `Folder:<id>`, names are the folder path like `Parent/Child`), Inbox/Sent Items/Drafts/Junk
 Email/Deleted Items map to `INBOX`/`SENT`/`DRAFT`/`SPAM`/`TRASH` (sub-folders of Junk and Deleted Items
 carry `SPAM`/`TRASH` too), Archive is `ARCHIVE`; unread is `UNREAD`, high importance `IMPORTANT`,
 categories `Cat:<name>`, Focused Inbox `FOCUSED`. Search links are each message's Outlook web link.
 Because a message is in exactly one folder, adding a label in Outlook **moves** the message (out of the
 Inbox, or out of the folder it was in), `archive` moves it to Archive and removing the folder it is in
-moves it back to the Inbox; a plan or rule may add at most one folder. Saved rules are shared by both
+moves it back to the Inbox; a plan or rule may add at most one folder. `create_labels` creates folders
+**inside the Inbox** (`A/B` = folder B inside A), so folder names are written from the Inbox down
+(`Finance`, not `Inbox/Finance`; if a top-level folder has the same first name, the Inbox one keeps the
+`Inbox/` prefix). `rename_label` renames the folder in place (only the last part of the path);
+`merge_labels` moves every message from one folder to the other. Undo moves each message back to the
+folder it came from (if it is still where the action left it) and restores read state and importance.
+Outlook never moves mail to Deleted Items or Junk Email and never deletes a folder. Saved rules are shared by both
 accounts (a rule's `accounts` limits it); label names are looked up per account, so in Outlook they
 name folders.
 
@@ -127,8 +133,8 @@ take first; archiving filters never archive security/code subjects. `run_rules` 
 
 | Tool | What it does |
 |---|---|
-| `rename_label(label, new_name, include_sublabels)` | Preview of a rename (sub-labels too, like Gmail's UI); undo renames back. |
-| `merge_labels(source, target)` | Preview of moving every message from one label to another; the source stays, empty. |
+| `rename_label(label, new_name, include_sublabels, rules_scope, rule_copy_names)` | Preview of a rename (sub-labels too, like Gmail's UI); undo renames back. If a saved rule using the label also runs on the other account, the first answer is a question: call again with `rules_scope="both"` (the rule stays shared with the new name, and the other mailbox's label with the same name is renamed too) or `"this"` (the rule keeps the old name for the other account; a copy with the new name, `<rule> (<account>)` unless `rule_copy_names` says otherwise, runs only here). Undo reverts all of it. |
+| `merge_labels(source, target, rules_scope, rule_copy_names)` | Preview of moving every message from one label to another; the source stays, empty. Same `rules_scope` question; with `"both"` the other mailbox is merged too when it has both labels. |
 
 Both update saved rules that use the old name, and undo reverts those edits too.
 

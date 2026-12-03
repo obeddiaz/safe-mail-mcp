@@ -3,7 +3,7 @@
 Registro de la preparación para añadir Outlook. El plan completo y las notas de traspaso están en
 [`outlook-plan.md`](outlook-plan.md); el detalle técnico, en cada commit.
 
-## M0: capa de proveedores (commit da83a50)
+## M0: capa de proveedores (commit 8c0f42e)
 
 Objetivo: dejar Gmail detrás de una interfaz de proveedor y hacer que índice, planes, deshacer, reglas
 y digest sepan de qué cuenta se trata, **sin cambiar nada para Gmail**. Sin código de Outlook.
@@ -55,7 +55,7 @@ a ambos correos o solo a uno:
   regla no se repiten; se puede cambiar).
 - `undo_action` lo revierte todo junto. Si la regla ya era de una sola cuenta, no se pregunta nada.
 
-## M1: inicio de sesión de Outlook y comprobaciones de Graph (commit 4b06e33, en curso)
+## M1: inicio de sesión de Outlook y comprobaciones de Graph (commit b318f50, en curso)
 
 ### Qué cambió
 
@@ -77,7 +77,7 @@ a ambos correos o solo a uno:
 
 - `auth outlook` funcionó en el PC con los tres permisos. Microsoft no lista `offline_access` en la
   respuesta aunque sí entrega el token de renovación; el comando ahora comprueba el token guardado
-  (commit 95757d8).
+  (commit b350955).
 - `outlook-check` respondió todo (detalle en el plan, Handoff notes):
   - Los IDs inmutables funcionan con delta y `$batch`.
   - Las cabeceras se pueden pedir directamente en la consulta delta.

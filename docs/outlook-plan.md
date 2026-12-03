@@ -15,11 +15,11 @@ principles and tools as Gmail. Written so each milestone can run in a fresh Clau
 
 | Milestone | State | Commit | Notes |
 |---|---|---|---|
-| M0 Provider layer | done | da83a50 | Gmail unchanged (tests untouched, real-index outputs identical) |
-| M1 Outlook login + Graph check | done | 4b06e33, 95757d8 | Sign-in works on the PC; check results in Handoff notes; mapping table corrected |
-| M2 Outlook sync, index_status, search | done (owner check on the Pi pending) | 9c942b3 | Tests green (256); first full sync on the Pi and `index_status(account="outlook")` still to check |
-| M3 sender_stats, rules preview, digest | done | uncommitted, for review | Tests green (273); try the read-only calls in a new claude.ai conversation |
-| M4 Changes: categories, archive, read; apply/undo | todo | | |
+| M0 Provider layer | done | 8c0f42e | Gmail unchanged (tests untouched, real-index outputs identical) |
+| M1 Outlook login + Graph check | done | b318f50, b350955 | Sign-in works on the PC; check results in Handoff notes; mapping table corrected |
+| M2 Outlook sync, index_status, search | done (owner check on the Pi pending) | 40b739c | Tests green (256); first full sync on the Pi and `index_status(account="outlook")` still to check |
+| M3 sender_stats, rules preview, digest | done | c8de878 | Tests green (273); try the read-only calls in a new claude.ai conversation |
+| M4 Changes: folders, archive, read; apply/undo | done (owner's one-message test pending) | uncommitted, for review | Tests green (292); folders (not categories) per the owner's decision; shared-rule rename choice included |
 | M5 Outlook inbox rules from saved rules | todo | | |
 | M6 Deploy + docs | todo | | |
 
@@ -85,7 +85,7 @@ reuse it for Outlook-independent shared behavior.
   place that calls Graph without the client (a GET, on purpose).
 - Sign-in done on the PC (2026-12-02): all three scopes granted, refresh token saved, cache 0600.
   Microsoft does **not** list `offline_access` in the returned scopes; the CLI now checks for a saved
-  refresh token instead (95757d8). The Pi (deployed with M0+M1) has `OUTLOOK_CLIENT_ID` in `.env` and its
+  refresh token instead (b350955). The Pi (deployed with M0+M1) has `OUTLOOK_CLIENT_ID` in `.env` and its
   own signed-in session (`auth outlook` run in the container, 2026-12-02); Gmail keeps working there.
 
 #### `outlook-check` results (real account, 2026-12-02; counts only)
@@ -200,6 +200,58 @@ For M4:
 - Still not stored: `compauth` and SCL signals (optional; need a column + resync).
 - Not checked on real data in M3: the PC index has no Outlook rows (the Pi holds them).
 
+### M4 (2026-12-03) — write side for Outlook
+
+The M4 prompt still says categories; the owner confirmed **folders** (decision after M1) at the start of
+M4, and decided: **new top-level folders go inside the Inbox**; the **shared-rule rename choice is done
+in M4**.
+
+What exists now:
+- `graph.check_write`: the closed list of writes — PATCH `me/messages/{id}` (`isRead`, `importance`
+  normal/high only), POST `me/messages/{id}/move` (`destinationId`; never deleteditems, junkemail,
+  recoverableitemsdeletions, sentitems, drafts, outbox, searchfolders), POST
+  `me/mailFolders/{id}/childFolders` and PATCH `me/mailFolders/{id}` (`displayName` only). Anything else
+  raises before a request is sent (a bad item stops the whole `write_batch`). Message writes get
+  `?$select=id,parentFolderId` and `Prefer: return=minimal`; `write_batch` keeps only status and error
+  text, never a response body. `write` (single) is used for folders only.
+- `outlook.write_messages`: PATCH read/importance first, then move, `$batch` of 20, throttled items
+  retried (shared `_run_batch`); a message whose PATCH fails is not moved. Returns `{id: reason}`.
+- `OutlookProvider.modify` translates a settled group into those calls: the folder in `add` is the
+  destination (`INBOX` → `inbox`, `ARCHIVE` → `archive`, `Folder:<id>` → id, refused unless it is a
+  synced custom folder outside Junk/Deleted Items, checked against `outlook.folders`); `UNREAD`/`IMPORTANT`
+  → isRead/importance. `after_change` writes `messages.folder_id`. The stored `web_link` changes after a
+  move (its ItemID is not immutable) and is refreshed by the next delta sync.
+- `_apply_label_groups` (shared): partial failures are reported (`failed`: count, reasons, ids) and kept
+  out of `actions.changes`; for one-folder providers a move only goes ahead if the message is still in
+  the folder the preview saw (apply syncs first). Undo for Outlook (`_undo_moves`) gives each message back
+  what it lost in one change, only if it is still where the action left it (`left_as_they_are`
+  otherwise). The labels in `actions.changes` already name the source folder (`INBOX`/`ARCHIVE`/
+  `Folder:<id>`), so no separate folder record was needed.
+- Folders: `create_labels` → `write_create_folder` (inside the Inbox, reusing existing parts);
+  `rename_label` renames in place (only the last part of the path may change; moving folders refused);
+  `merge_labels` moves every message from A to B, A stays. **Folder names in the index are now written
+  from the Inbox down** (`Finance` for Inbox/Finance); a top-level folder with the same first name keeps
+  the plain name and the Inbox one becomes `Inbox/<name>`. `sync_labels` = `outlook.refresh_labels`
+  (rebuilds the labels table only; the folder snapshot of the delta sync is left alone).
+- Shared rules (Decisions, "Shared rules and label renames"): `rules.rename_impact` splits affected rules
+  into local and shared (shared = also runs on another account **that has labels in the index**, so an
+  account never synced does not trigger the question). With shared ones and no `rules_scope`, rename/merge
+  answer with a question and create no plan. `both`: rules renamed in place; the other mailbox's label with
+  the same name is renamed (rename) or merged (merge, when it has both labels) in the same plan/action
+  (`meta.other_renames` / `meta.other`, `changes.other`), undone together. `this`: the original keeps the
+  old names and loses this account in `accounts`; a copy (`<rule> (<account>)`, or `rule_copy_names`) runs
+  only here; undo deletes the copy and restores `accounts`.
+
+To check on the real account (first one-message test):
+- That the move answer is small (we never read it, but `return=minimal` and `$select` should make
+  Graph send 204 or `id,parentFolderId`). Not verifiable from tests.
+- That `destinationId: "inbox"` / `"archive"` (well-known names) are accepted by move.
+- After a sync, `unverified` stays 0 for the moved message (the move arrives as rm + add in delta).
+
+For M5: rules convert to `messageRules` with `moveToFolder` (folder ids from `Folder:<id>`), never
+`delete`/`moveToFolder` Junk/Deleted Items; `graph.check_write` needs one more entry (POST/DELETE of a
+rule this server created — DELETE only for undo of its own rule, as Gmail filters do).
+
 ---
 
 ## Decisions (agreed or recommended)
@@ -213,7 +265,7 @@ For M4:
 | Metadata only | Every Graph message request uses an explicit `$select`; never `body`, `bodyPreview`, `uniqueBody`, attachments. Graph returns `bodyPreview` by default without `$select`. |
 | Stable IDs | Always send `Prefer: IdType="ImmutableId"`; index and undo rely on IDs surviving moves. |
 | Still vetoed | No send, no delete, no move to Deleted Items/Junk, no category deletion, no unsubscribe. |
-| Outlook labels are folders (owner, after M1; implement in M2–M5) | In Outlook a "label" is a **folder**: custom folders are the user labels (index pseudo-labels `Folder:<id>`, `user_label_prefix = "Folder:"`, names in `labels` like Gmail's), well-known folders map to the system labels (Inbox → `INBOX`, Sent Items → `SENT`, Drafts → `DRAFT`, Junk → `SPAM`, Deleted Items → `TRASH`); Archive and any other folder mean "not in INBOX". A message is in exactly one folder, so: **adding a label = moving** to that folder (it also leaves the Inbox, so `archive` is implied); a rule may add **at most one** folder label in Outlook (more is a validation error for Outlook, or the rule is skipped there with the reason); with several matching rules the first one (priority) decides the folder; `remove_labels` of a folder = move back to the Inbox. `archive` alone = move to Archive. Undo moves each message back to the folder it was in (recorded per message). `create_labels` creates folders (`A/B` = sub-folder B of A; where top-level ones go is decided in M4); `rename_label` renames the folder (folders can be renamed, unlike categories); `merge_labels` moves every message from folder A to folder B and leaves A empty (never deleted). Read state and `mark_important` (`importance = high`) stay as message properties. Outlook inbox rules (M5) use `moveToFolder` instead of `assignCategories`. |
+| Outlook labels are folders (owner, after M1; implement in M2–M5) | (M4: top-level folders created by this server go **inside the Inbox**.) In Outlook a "label" is a **folder**: custom folders are the user labels (index pseudo-labels `Folder:<id>`, `user_label_prefix = "Folder:"`, names in `labels` like Gmail's), well-known folders map to the system labels (Inbox → `INBOX`, Sent Items → `SENT`, Drafts → `DRAFT`, Junk → `SPAM`, Deleted Items → `TRASH`); Archive and any other folder mean "not in INBOX". A message is in exactly one folder, so: **adding a label = moving** to that folder (it also leaves the Inbox, so `archive` is implied); a rule may add **at most one** folder label in Outlook (more is a validation error for Outlook, or the rule is skipped there with the reason); with several matching rules the first one (priority) decides the folder; `remove_labels` of a folder = move back to the Inbox. `archive` alone = move to Archive. Undo moves each message back to the folder it was in (recorded per message). `create_labels` creates folders (`A/B` = sub-folder B of A; where top-level ones go is decided in M4); `rename_label` renames the folder (folders can be renamed, unlike categories); `merge_labels` moves every message from folder A to folder B and leaves A empty (never deleted). Read state and `mark_important` (`importance = high`) stay as message properties. Outlook inbox rules (M5) use `moveToFolder` instead of `assignCategories`. |
 | Shared rules and label renames (agreed after M0, implement in M3/M4) | When `rename_label` or `merge_labels` touches a label used by a **shared** rule (no `accounts`, or both accounts), the preview asks: apply to both mailboxes or only this one? **Both**: the label is renamed in both mailboxes in one plan (if the other mailbox has a label/category with that name; if not, only the rule changes) and the rule stays shared with the new name. **Only this one**: the original rule keeps the old name and becomes `accounts=[<other account>]`; a copy with the new name is created with `accounts=[<this account>]`, named e.g. `<rule> (outlook)` (rule names are unique; the preview proposes the name and the user can change it). `undo_action` reverts everything together: deletes the copy, restores the original's scope, renames the label back. Rules already limited to one account: no question. |
 
 ## Gmail → Outlook mapping

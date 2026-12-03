@@ -70,8 +70,42 @@ Los cambios de M2 están **sin commit**, listos para revisar.
   Si la sincronización previa del digest falla, el digest sale igual con un aviso.
 - **Tests.** 17 nuevos con filas tipo Outlook (273 en total).
 
+## M4: cambios en Outlook (aplicar y deshacer)
+
+- **Decisiones del dueño al empezar.** Se sigue con **carpetas** (no categorías, aunque el prompt de M4
+  las mencione). Las carpetas nuevas se crean **dentro de la Bandeja de entrada**. La pregunta "¿en los
+  dos buzones o solo en este?" para reglas compartidas se hace en M4.
+- **Qué puede escribir el servidor en Outlook (lista cerrada).** Marcar leído/no leído, importancia
+  normal/alta, mover un correo a una carpeta (nunca a Elementos eliminados, Correo no deseado, Enviados,
+  Borradores ni Bandeja de salida), crear una carpeta y renombrar una carpeta. Cualquier otra cosa se
+  rechaza antes de enviar nada. No se borra nada ni se envía nada.
+- **Aplicar.** Los cambios van en `$batch` de 20, con reintentos si Microsoft pide esperar. Primero
+  leído/importancia, luego el movimiento (si lo primero falla, el correo no se mueve). Los correos que
+  fallan se informan en `failed` y no entran en la acción. Si un correo se movió desde la vista previa, no
+  se toca.
+- **Deshacer.** Cada correo vuelve a la carpeta de donde salió y recupera leído/importancia, solo si sigue
+  donde lo dejó la acción; si no, se deja como está y se informa.
+- **Carpetas.** `create_labels` crea carpetas dentro de la bandeja (`A/B` = B dentro de A). Los nombres en
+  el índice ahora van desde la bandeja (`Finance`, no `Inbox/Finance`); si hay una carpeta de primer
+  nivel con el mismo nombre, la de la bandeja queda como `Inbox/Finance`. `rename_label` renombra la
+  carpeta sin moverla; `merge_labels` mueve todos los correos de una carpeta a otra (la vacía se queda).
+- **Reglas compartidas.** Al renombrar o fusionar una etiqueta que usa una regla que corre en las dos
+  cuentas, la primera respuesta es una pregunta. `rules_scope="both"`: la regla sigue compartida con el
+  nombre nuevo y la etiqueta del otro buzón con el mismo nombre también cambia. `rules_scope="this"`: la
+  regla original se queda con el nombre viejo para la otra cuenta y una copia con el nombre nuevo corre
+  solo en esta. Deshacer revierte todo junto.
+- **Tests.** 20 nuevos con el Graph simulado (292 en total): lista cerrada de escrituras, carpetas,
+  mover y deshacer, archivar + leído, importancia, fallo parcial, reintentos y lotes de 20, deshacer con
+  un correo movido después, nunca a Correo no deseado, reglas, renombrar, fusionar y reglas compartidas.
+
+## Pendiente (después de M4)
+
+- El dueño prueba con UN correo (pasos en el mensaje final de la sesión) y revisa los puntos "To check on
+  the real account" del plan.
+- M5: reglas de Outlook (`messageRules`) a partir de las reglas guardadas.
+
 ## Pendiente (después de M3)
 
 - Probar las llamadas de solo lectura en una conversación nueva de claude.ai (después de desplegar).
 - M4: aplicar/deshacer en Outlook, y la pregunta "¿renombrar en ambos buzones o solo en este?" para
-  reglas compartidas (todavía no está hecha).
+  reglas compartidas (hecho en M4, ver arriba).

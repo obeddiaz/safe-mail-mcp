@@ -201,6 +201,97 @@ def rename_label_refs(con, mapping: dict[str, str], dry_run: bool = False, accou
     return changed
 
 
+def _uses(rule: Rule, low: dict[str, str]) -> bool:
+    new = rule.model_copy(update={
+        "add_labels": [low.get(x.lower(), x) for x in rule.add_labels],
+        "remove_labels": [low.get(x.lower(), x) for x in rule.remove_labels],
+        "filters": _rename_in_filters(rule.filters, low),
+    })
+    return new.model_dump() != rule.model_dump()
+
+
+def _has_labels(con, account: str) -> bool:
+    return con.execute("SELECT 1 FROM labels WHERE account=? LIMIT 1", (account,)).fetchone() is not None
+
+
+def other_accounts(con, rule: Rule, account: str) -> list[str]:
+    """Other synced accounts this rule also runs on (empty: the rule is effectively this account's)."""
+    return [a for a in providers.PROVIDERS if a != account and applies_to(rule, a) and _has_labels(con, a)]
+
+
+def rename_impact(con, mapping: dict[str, str], account: str) -> dict:
+    """Which rules a label rename/merge in `account` touches: {"local": [names], "shared": [{rule,
+    other_accounts, copy_name}]}. Shared rules also run on another synced account, so the user chooses
+    whether the new name applies to both mailboxes or only to this one."""
+    low = {k.lower(): v for k, v in mapping.items()}
+    taken = {r.name.lower() for r in load(con)}
+    out: dict = {"local": [], "shared": []}
+    for r in load(con):
+        if not applies_to(r, account) or not _uses(r, low):
+            continue
+        others = other_accounts(con, r, account)
+        if not others:
+            out["local"].append(r.name)
+            continue
+        copy = base = clean(f"{r.name} ({account})", 80)
+        n = 2
+        while copy.lower() in taken:
+            copy = clean(f"{base} {n}", 80)
+            n += 1
+        taken.add(copy.lower())
+        out["shared"].append({"rule": r.name, "other_accounts": others, "copy_name": copy})
+    return out
+
+
+def apply_label_renames(con, mapping: dict[str, str], account: str, scope: str | None = None,
+                        copy_names: dict[str, str] | None = None) -> dict:
+    """Applies a label rename/merge to the saved rules and returns what undo needs.
+    scope 'both' (or no shared rule): every rule running on `account` switches to the new names, so
+    shared rules stay shared. scope 'this': each shared rule keeps the old names and stops running on
+    `account`; a copy with the new names runs only on `account`."""
+    low = {k.lower(): v for k, v in mapping.items()}
+    split = []
+    if scope == "this":
+        names = {x["rule"]: x["copy_name"] for x in rename_impact(con, mapping, account)["shared"]}
+        names.update({k: v for k, v in (copy_names or {}).items() if k in names})
+        for r in load(con):
+            if r.name not in names:
+                continue
+            old_accounts = r.accounts
+            keep = [a for a in providers.PROVIDERS if a != account and applies_to(r, a)]
+            copy = r.model_copy(update={
+                "id": None, "name": names[r.name], "accounts": [account],
+                "add_labels": [low.get(x.lower(), x) for x in r.add_labels],
+                "remove_labels": [low.get(x.lower(), x) for x in r.remove_labels],
+                "filters": _rename_in_filters(r.filters, low),
+            })
+            if con.execute("SELECT 1 FROM rules WHERE lower(name)=?", (copy.name.lower(),)).fetchone():
+                raise ValueError(f"A rule called '{copy.name}' already exists; choose another name for the copy.")
+            saved = save(con, copy)
+            save(con, r.model_copy(update={"accounts": keep}))
+            split.append({"original_id": r.id, "rule": r.name, "old_accounts": old_accounts,
+                          "copy_id": saved.id, "copy_name": saved.name})
+    changed = rename_label_refs(con, mapping, account=account)
+    return {"mapping": mapping, "changed": changed, "split": split, "scope": scope or "both"}
+
+
+def undo_label_renames(con, record: dict | None, account: str) -> list[str]:
+    """Reverts apply_label_renames: copies deleted, originals back on their accounts, names back."""
+    if not record or not (record.get("changed") or record.get("split")):
+        return []
+    out = []
+    for sp in record.get("split", []):
+        con.execute("DELETE FROM rules WHERE id=?", (sp["copy_id"],))
+        row = con.execute("SELECT * FROM rules WHERE id=?", (sp["original_id"],)).fetchone()
+        if row:
+            save(con, _from_row(row).model_copy(update={"accounts": sp["old_accounts"]}))
+        out.append(sp["rule"])
+    con.commit()
+    back = {new: old for old, new in record["mapping"].items()}
+    out += [x for x in rename_label_refs(con, back, account=account) if x not in out]
+    return out
+
+
 # ---------------------------------------------------------------- description
 
 _PRESET_TEXT = {"codes": "subject looks like a login/verification code",

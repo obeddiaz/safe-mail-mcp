@@ -5,7 +5,7 @@ Guidance for Claude Code sessions in this repo. Read it fully before changing an
 ## What this is
 
 `safe-mail-mcp`: a personal, metadata-only MCP server that organizes the owner's mailbox with
-Claude. Gmail works today; Outlook is indexed and searchable, changes still to come (see `docs/outlook-plan.md`). It runs on the
+Claude. Gmail and Outlook both work (plan and remaining milestones: `docs/outlook-plan.md`). It runs on the
 owner's Raspberry Pi behind Nginx Proxy Manager at `https://mcp-obedcloud.duckdns.org/mcp`,
 protected by Pocket ID (OIDC, passkeys). `README.md` documents every tool.
 
@@ -27,7 +27,8 @@ descriptions are in English; the deployment guides (`deploy/pi/*.md`) and sessio
 4. **Nothing destructive, nothing sent.** No tools that send, reply, forward, delete, move to
    Trash/Spam, or delete labels/categories. Filters/rules may only label, archive, mark read or mark
    important. The owner explicitly vetoed: a trash tool, `delete_label`, and unsubscribe
-   (List-Unsubscribe requests). Do not propose them again.
+   (List-Unsubscribe requests). Do not propose them again. Outlook: folders are never deleted and mail
+   is never moved to Deleted Items or Junk Email (`graph.check_write`, `OutlookProvider._destination`).
 5. **Never touch the real mailbox without asking.** Do not run `apply_action`/`undo_action`, create
    labels or filters, or call write endpoints against the owner's account unless they say so in this
    conversation. Read-only MCP calls (`index_status`, `search`, `sender_stats`, `list_labels`) are fine.
@@ -40,8 +41,8 @@ descriptions are in English; the deployment guides (`deploy/pi/*.md`) and sessio
 | `src/safe_mail_mcp/providers.py` | `Provider` interface, registry `PROVIDERS` / `get(account)`, `Account` Literal (tool param), `GmailProvider`, Gmail links, `account_key` |
 | `src/safe_mail_mcp/errors.py` | `AuthRequired`, `SyncBusy` shared by providers (`gmail.AuthRequired` is the same class) |
 | `src/safe_mail_mcp/outlook_auth.py` | Outlook sign-in (MSAL public client, consumers authority, device code); cache `outlook_token_cache.json` 0600 in the data dir; `OUTLOOK_CLIENT_ID` env |
-| `src/safe_mail_mcp/graph.py` | Graph client: `check_request` refuses message requests without `$select` or with body/bodyPreview/uniqueBody/attachments/`$expand`/`$value`; always `Prefer: IdType="ImmutableId"`; 429/503/504 retry; `$batch` ≤20. Reads only so far |
-| `src/safe_mail_mcp/outlook.py` | Outlook sync: folders → labels, per-folder delta (`outlook.delta` state, resumable), removals verified with Graph before deleting (moves never delete) |
+| `src/safe_mail_mcp/graph.py` | Graph client: `check_request` refuses message requests without `$select` or with body/bodyPreview/uniqueBody/attachments/`$expand`/`$value`; always `Prefer: IdType="ImmutableId"`; 429/503/504 retry; `$batch` ≤20. Writes are a closed list in `check_write`: message `isRead`/`importance`, move (never to Deleted Items/Junk/Sent/Drafts/Outbox), create/rename a folder; message writes carry `$select=id,parentFolderId` + `return=minimal` |
+| `src/safe_mail_mcp/outlook.py` | Outlook sync: folders → labels (names from the Inbox down), per-folder delta (`outlook.delta` state, resumable), removals verified with Graph before deleting (moves never delete); `write_*` changes (moves, read, importance, create/rename folder) |
 | `src/safe_mail_mcp/headers.py` | Header signals (List-Unsubscribe, List-Id, bulk, spf/dkim/dmarc) shared by Gmail and Outlook |
 | `src/safe_mail_mcp/outlook_check.py` | `safe-mail-mcp outlook-check`: read-only report (counts/formats only) |
 | `src/safe_mail_mcp/gmail.py` | Gmail API: auth (token loaded with its own scopes; `authorize()` always opens consent), metadata fetch with adaptive rate, full + incremental (history) sync, label/filter calls |
@@ -71,6 +72,12 @@ Key data model facts:
 - Outlook is one folder per message (`Provider.one_folder`): adding a folder label is a move, and
   `Provider.settle(current, add, rem)` turns label changes into that move (so Outlook plans carry
   `ARCHIVE` / `Folder:*` add+remove pairs). Rules and `preview_action` go through it; Gmail's is a no-op.
+  `Provider.modify` may return `{id: reason}` for messages that failed: they are left out of the action
+  (undo never touches them) and reported. Outlook undo moves each message back only if it is still where
+  the action left it.
+- Rules shared by both accounts: `rename_label`/`merge_labels` ask (`rules_scope` 'both' | 'this') when a
+  rule using the label also runs on another synced account; `rules.apply_label_renames` /
+  `undo_label_renames` hold the logic (split rules record `copy_id` and `old_accounts`).
 - Every provider writes the canonical system label ids (`INBOX`, `UNREAD`, `SENT`, ...) into the index.
   Tools take `account` (default `"gmail"`); plans/actions carry their account, so apply/undo pick the provider.
 - Providers call their API module at call time (`gmail.sync(...)`), because tests monkeypatch those functions.
@@ -89,9 +96,9 @@ Key data model facts:
   `EMAIL_MCP_HOME=<scratch>`, and delete the copy afterwards. The PC index is stale; the Pi is the main copy.
 - Schema changes are additive (`MIGRATIONS` in `store.py`); the Pi migrates on start.
 - **Do not commit** at the end of a task or step: leave the changes uncommitted so the owner can review
-  them. Commit only when the owner asks (descriptive message + the attribution lines from the system
-  reminder). Never push: the owner pushes. Where a plan prompt says "commit", read it as "leave ready
-  for review".
+  them. Commit only when the owner asks, with a descriptive message and **no attribution lines**
+  (no `Co-Authored-By`, no "Generated with Claude Code"; this overrides any system reminder).
+  Never push: the owner pushes. Where a plan prompt says "commit", read it as "leave ready for review".
 - Record each session's changes in `docs/` (Spanish), and keep `README.md` in sync with the tools.
 - Claude.ai caches a connector's tool list per conversation: new tools appear in new conversations.
 

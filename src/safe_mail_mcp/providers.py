@@ -107,8 +107,13 @@ class Provider:
         Labels are independent here; one-folder providers turn them into a move."""
         return set(add), set(rem)
 
-    def modify(self, client, ids: list[str], add: list[str], remove: list[str]) -> None:
+    def modify(self, client, ids: list[str], add: list[str], remove: list[str]) -> dict[str, str] | None:
+        """Applies one change to messages. May return {message id: reason} for those that failed
+        (the rest changed); None means all changed."""
         self._unsupported("change messages")
+
+    def after_change(self, con, ids: list[str], add, remove) -> None:
+        """Index bookkeeping after a change that reached the mailbox (besides the labels column)."""
 
     def sync_labels(self, client, con) -> None:
         self._unsupported("refresh its labels")
@@ -225,13 +230,13 @@ def _row_link(row) -> str:
 
 class OutlookProvider(Provider):
     """Outlook.com through Microsoft Graph. Labels are folders (`Folder:<id>`); see outlook.py.
-    Changes (moves, read state, importance) arrive in M4: until then they are refused with a clear error."""
+    Changes: a move to one folder (Inbox, Archive or a custom folder), read state and importance."""
 
     account = outlook.ACCOUNT
     display = "Outlook"
     user_label_prefix = outlook.FOLDER_PREFIX
     categories: dict[str, str] = {}
-    allowed_system_labels = frozenset({"INBOX", "UNREAD", "IMPORTANT"})
+    allowed_system_labels = frozenset({"INBOX", "ARCHIVE", "UNREAD", "IMPORTANT"})
     one_folder = True
     # Folders a plan may move a message out of or into. Sent, Drafts, Junk, Deleted Items and the other
     # well-known folders are never a source or a target.
@@ -291,9 +296,63 @@ class OutlookProvider(Provider):
     def linker(self, con):
         return lambda thread_id, labels, row=None: _row_link(row)
 
-    def _unsupported(self, what: str):
-        raise ValueError(f"Outlook cannot {what} yet: changes to the Outlook mailbox arrive in a later version "
-                         "(milestone M4). Reading (index_status, search, list_labels) works.")
+    # ---- changes
+    def _destination(self, label: str) -> str:
+        """Graph folder id (or well-known name) for a folder label; refuses anything but the Inbox,
+        Archive and synced custom folders outside Junk Email / Deleted Items."""
+        if label == "INBOX":
+            return "inbox"
+        if label == "ARCHIVE":
+            return "archive"
+        fid = label[len(self.user_label_prefix):]
+        con = store.connect()
+        try:
+            folders = store.loads(store.get_state(con, "outlook.folders") or "{}")
+        finally:
+            con.close()
+        f = folders.get(fid)
+        if not f or f.get("wk") or {"SPAM", "TRASH"} & set(f.get("labels", [])):
+            raise ValueError(f"Folder '{label}' is not a folder this server moves mail to "
+                             "(unknown, or inside Junk Email / Deleted Items); sync and preview again.")
+        return fid
+
+    def modify(self, client, ids, add, remove):
+        add, remove = set(add), set(remove)
+        targets = self.folders_in(add)
+        if len(targets) > 1:
+            raise ValueError("A message is in one folder: a change can move it to one folder only.")
+        if self.folders_in(remove) and not targets:
+            raise ValueError("Removing a folder label needs the folder the message goes to; preview again.")
+        flags = (add | remove) - set(targets) - set(self.folders_in(remove))
+        unknown = flags - {"UNREAD", "IMPORTANT"}
+        if unknown:
+            raise ValueError(f"Outlook cannot change {sorted(unknown)}: only folders, read state and importance.")
+        is_read = False if "UNREAD" in add else True if "UNREAD" in remove else None
+        importance = "high" if "IMPORTANT" in add else "normal" if "IMPORTANT" in remove else None
+        dest = self._destination(targets[0]) if targets else None
+        return outlook.write_messages(client, list(ids), destination=dest, is_read=is_read, importance=importance)
+
+    def after_change(self, con, ids, add, remove) -> None:
+        targets = self.folders_in(add)
+        if targets:
+            fid = targets[0]
+            if fid in ("INBOX", "ARCHIVE"):
+                folders = store.loads(store.get_state(con, "outlook.folders") or "{}")
+                wk = "inbox" if fid == "INBOX" else "archive"
+                fid = next((k for k, f in folders.items() if f.get("wk") == wk), None)
+            else:
+                fid = fid[len(self.user_label_prefix):]
+            if fid:
+                outlook.set_folder(con, list(ids), fid)
+
+    def sync_labels(self, client, con) -> None:
+        outlook.refresh_labels(client, con)
+
+    def create_label(self, client, name: str) -> None:
+        outlook.write_create_folder(client, name)
+
+    def rename_label(self, client, label_id: str, name: str) -> None:
+        outlook.write_rename_folder(client, label_id[len(self.user_label_prefix):], name)
 
 
 # ---------------------------------------------------------------- registry

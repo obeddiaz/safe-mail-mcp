@@ -346,17 +346,6 @@ def test_list_labels_works_for_outlook(con, box):
     assert lbl["Newsletters"]["count"] == 1 and lbl["Newsletters"]["type"] == "user"
 
 
-def test_changes_to_outlook_are_refused_readably_for_now(con, box):
-    box.add("m1")
-    sync(box, con)
-    plan = server.preview_action(Filters(ids=["m1"]), mark_read=True, account=A)
-    with pytest.raises(ValueError, match="Outlook cannot change messages yet"):
-        server.apply_action(plan["plan_id"])
-    assert "UNREAD" in labels(con, "m1")
-    with pytest.raises(ValueError, match="Outlook cannot"):
-        server.create_labels(["New"], account=A)
-
-
 def test_a_second_sync_at_once_is_busy(con, box, monkeypatch):
     def inner(*a, **k):
         with pytest.raises(SyncBusy):

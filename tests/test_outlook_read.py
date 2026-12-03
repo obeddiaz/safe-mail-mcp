@@ -168,17 +168,13 @@ def test_sent_drafts_and_gmail_scoped_rules_are_left_alone(box):
     assert ch == {} and res["report"] == []
 
 
-def test_run_rules_tool_makes_a_preview_plan_that_cannot_apply_yet(box, monkeypatch):
-    monkeypatch.setattr(providers.OutlookProvider, "client", lambda self: object())
+def test_run_rules_tool_makes_a_plan_for_outlook(box):
     msg(box, "o1")
     save(box, name="Promos", add_labels=["Promos"])
     out = server.run_rules(since="all", account=A)
-    assert out["messages_to_change"] == 1 and "preview_only" in out
+    assert out["messages_to_change"] == 1 and out["plan_id"]
     assert out["changes"] == [{"count": 1, "add": ["Promos"], "remove": ["INBOX"]}]
-    with pytest.raises(ValueError, match="M4"):
-        server.apply_action(out["plan_id"])
-    assert store.get_labels_of(box, A, ["o1"])["o1"] == {"INBOX", "UNREAD"}
-    assert server.list_actions(account=A)["actions"] == []
+    assert store.get_labels_of(box, A, ["o1"])["o1"] == {"INBOX", "UNREAD"}   # a preview changes nothing
 
 
 def test_describe_rules_speaks_in_folders_for_outlook(box):

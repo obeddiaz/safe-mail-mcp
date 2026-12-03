@@ -6,8 +6,14 @@ $select or with body/bodyPreview/uniqueBody/attachments, and always asks for imm
 Mapping (docs/outlook-plan.md): a message is in exactly one folder. Well-known folders become the
 canonical system labels (Inbox -> INBOX, Sent Items -> SENT, Drafts -> DRAFT, Junk Email -> SPAM,
 Deleted Items -> TRASH, Archive -> ARCHIVE, ...); custom folders become `Folder:<folder id>`; anything
-below Junk Email / Deleted Items also carries SPAM / TRASH. isRead=false -> UNREAD, importance=high ->
+below Junk Email / Deleted Items also carries SPAM / TRASH. A custom folder's label name is its path,
+and folders inside the Inbox are named from the Inbox down (Inbox/Finance is "Finance"), because that is
+where this server creates folders; if a top-level folder has the same first name, the Inbox ones keep
+the "Inbox/" prefix so every name points at one folder. isRead=false -> UNREAD, importance=high ->
 IMPORTANT, categories -> `Cat:<name>`, Focused Inbox -> FOCUSED.
+
+Changes (write_* functions): read state, importance, moving a message to a folder (never to Deleted
+Items or Junk Email), creating and renaming folders. Folders and messages are never deleted.
 
 Sync: one delta query per folder. The first pass of a folder lists everything (resumable page by page);
 later runs follow the stored deltaLink. A move shows up as "removed" in the old folder and "added" in
@@ -40,6 +46,7 @@ SKIPPED_WELL_KNOWN = ("searchfolders", "recoverableitemsdeletions")
 # Labels that are not folders.
 FLAG_LABELS = ("UNREAD", "IMPORTANT", "FOCUSED")
 FOLDER_PREFIX = "Folder:"
+INBOX_PREFIX = "Inbox/"
 CATEGORY_PREFIX = "Cat:"
 
 FOLDER_FIELDS = ["id", "displayName", "parentFolderId", "childFolderCount", "totalItemCount", "isHidden"]
@@ -74,7 +81,9 @@ def list_folders(c: graph.GraphClient) -> tuple[dict[str, dict], set[str]]:
     folders: dict[str, dict] = {}
     skipped: set[str] = {fid for fid, wk in wk_ids.items() if wk in SKIPPED_WELL_KNOWN}
 
-    def walk(path: str, parent_name: str | None, inherited: frozenset[str]):
+    inbox_tree: set[str] = set()
+
+    def walk(path: str, parent_name: str | None, inherited: frozenset[str], in_inbox: bool = False):
         # parent_name None: inside a folder that is not synced, so only the ids are collected.
         for page in c.pages(path, select=FOLDER_FIELDS, params={"includeHiddenFolders": "true", "$top": "100"}):
             for f in page.get("value", []):
@@ -97,10 +106,19 @@ def list_folders(c: graph.GraphClient) -> tuple[dict[str, dict], set[str]]:
                 own = WELL_KNOWN[wk] if wk else FOLDER_PREFIX + fid
                 folders[fid] = {"name": path_name, "wk": wk, "parent": f.get("parentFolderId"),
                                 "total": int(f.get("totalItemCount") or 0), "labels": sorted({own} | below)}
+                if in_inbox:
+                    inbox_tree.add(fid)
                 if f.get("childFolderCount"):
-                    walk(f"me/mailFolders/{fid}/childFolders", path_name, frozenset(below))
+                    # Folders inside the Inbox are named from the Inbox down ("Finance", not "Inbox/Finance").
+                    walk(f"me/mailFolders/{fid}/childFolders", "" if wk == "inbox" else path_name,
+                         frozenset(below), in_inbox or wk == "inbox")
 
     walk("me/mailFolders", "", frozenset())
+    # A top-level folder with the same first name keeps it; the Inbox ones get the "Inbox/" prefix.
+    top = {f["name"].split("/")[0].lower() for fid, f in folders.items() if fid not in inbox_tree}
+    for fid in inbox_tree:
+        if folders[fid]["name"].split("/")[0].lower() in top:
+            folders[fid]["name"] = INBOX_PREFIX + folders[fid]["name"]
     return folders, skipped
 
 
@@ -224,6 +242,78 @@ def _store(con, item: dict, folders: dict[str, dict], folder_id: str | None) -> 
 def _row_folder(con, mid: str) -> str | None:
     r = con.execute("SELECT folder_id FROM messages WHERE account=? AND id=?", (ACCOUNT, mid)).fetchone()
     return r[0] if r else None
+
+
+# ---------------------------------------------------------------- changes
+
+def refresh_labels(c: graph.GraphClient, con) -> dict[str, dict]:
+    """Rebuilds the labels table from the live folder tree (after creating or renaming a folder).
+    The folder snapshot used by the delta sync is left alone: the next sync compares against it."""
+    folders, _ = list_folders(c)
+    _sync_labels(c, con, folders)
+    return folders
+
+
+def write_create_folder(c: graph.GraphClient, name: str) -> str:
+    """Creates the folder path `name` inside the Inbox ('A/B' = B inside A), reusing the parts that
+    exist. Returns the id of the last part."""
+    parts = [p.strip() for p in name.split("/")]
+    if len(parts) > 1 and parts[0].lower() == "inbox":
+        parts = parts[1:]
+    parent = "inbox"
+    for part in parts:
+        found = None
+        for page in c.pages(f"me/mailFolders/{parent}/childFolders", select=["id", "displayName"],
+                            params={"includeHiddenFolders": "true", "$top": "100"}):
+            found = next((f["id"] for f in page.get("value", [])
+                          if str(f.get("displayName", "")).strip().lower() == part.lower()), None)
+            if found:
+                break
+        if not found:
+            found = c.write("POST", f"me/mailFolders/{parent}/childFolders", {"displayName": part}).get("id")
+            if not found:
+                raise graph.GraphError(500, "NoId", "Graph did not return the new folder's id.")
+        parent = found
+    return parent
+
+
+def write_rename_folder(c: graph.GraphClient, folder_id: str, new_path: str) -> None:
+    """Renames a folder in place: only the last part of the path changes (a folder is never moved)."""
+    name = new_path.split("/")[-1].strip()
+    current = c.get(f"me/mailFolders/{folder_id}", select=["displayName"]).get("displayName", "")
+    if current != name:
+        c.write("PATCH", f"me/mailFolders/{folder_id}", {"displayName": name})
+
+
+def write_messages(c: graph.GraphClient, ids: list[str], destination: str | None = None,
+                   is_read: bool | None = None, importance: str | None = None) -> dict[str, str]:
+    """Sets read state / importance, then moves (each message one request per change, $batch of 20).
+    Returns {message id: reason} for the ones that failed; a message that fails its property change
+    is not moved."""
+    failed: dict[str, str] = {}
+
+    def run(items):
+        res = c.write_batch(items)
+        for it in items:
+            r = res.get(it["id"])
+            if r is None:
+                failed[it["id"]] = "no answer from Graph"
+            elif r["status"] >= 400:
+                failed[it["id"]] = r.get("error", f"HTTP {r['status']}")
+
+    props = {k: v for k, v in (("isRead", is_read), ("importance", importance)) if v is not None}
+    if props:
+        run([{"id": i, "method": "PATCH", "url": f"me/messages/{i}", "body": props} for i in ids])
+    if destination:
+        run([{"id": i, "method": "POST", "url": f"me/messages/{i}/move", "body": {"destinationId": destination}}
+             for i in ids if i not in failed])
+    return failed
+
+
+def set_folder(con, ids: list[str], folder_id: str) -> None:
+    """Records in the index where moved messages are now (the next sync refreshes their web links)."""
+    con.executemany("UPDATE messages SET folder_id=? WHERE account=? AND id=?",
+                    [(folder_id, ACCOUNT, i) for i in ids])
 
 
 # ---------------------------------------------------------------- sync

@@ -7,8 +7,10 @@ Safety rules enforced here, not left to callers:
   * Every request (and every request inside a $batch) sends Prefer: IdType="ImmutableId", so a
     message keeps its id when it moves between folders; the index and undo rely on that.
   * 429/503/504 are retried after Retry-After (or exponential backoff), inside $batch too.
-  * Only reads exist for now (GET, and $batch of GETs). Changes arrive in a later milestone and
-    stay limited to categories, read state, importance and moving to Archive.
+  * Writes are a closed list (check_write): a message's read state and importance, moving a message to
+    a folder (never to Deleted Items, Junk Email or Recoverable Items), creating a mail folder and
+    renaming one. Nothing is deleted or sent. Message writes ask for `$select=id,parentFolderId` and
+    `Prefer: return=minimal`, so Graph has no reason to answer with content.
 """
 
 import random
@@ -29,6 +31,16 @@ TRIES = 8
 TIMEOUT = 60
 
 _MESSAGE_PATH = re.compile(r"/messages(/|$)", re.IGNORECASE)
+# Writes this client may make: (method, path pattern) -> allowed body keys.
+_WRITES = [
+    ("PATCH", re.compile(r"^/?me/messages/[^/?]+$"), {"isRead", "importance"}),
+    ("POST", re.compile(r"^/?me/messages/[^/?]+/move$"), {"destinationId"}),
+    ("POST", re.compile(r"^/?me/mailFolders/[^/?]+/childFolders$"), {"displayName"}),
+    ("PATCH", re.compile(r"^/?me/mailFolders/[^/?]+$"), {"displayName"}),
+]
+FORBIDDEN_DESTINATIONS = {"deleteditems", "junkemail", "recoverableitemsdeletions", "outbox", "sentitems",
+                          "drafts", "searchfolders"}
+WRITE_SELECT = "id,parentFolderId"
 
 
 class GraphError(RuntimeError):
@@ -66,6 +78,36 @@ def check_request(path: str, params: dict | None = None) -> None:
     bad = sorted(f.strip() for f in select.split(",") if f.strip().lower() in FORBIDDEN_FIELDS)
     if bad:
         raise ValueError(f"Content fields are never requested: {sorted(bad)}")
+
+
+def check_write(method: str, path: str, body: dict) -> None:
+    """Refuses any write outside the closed list above (and any body key it does not name)."""
+    route = urlsplit(path).path
+    for m, pattern, keys in _WRITES:
+        if method == m and pattern.match(route):
+            if not body or set(body) - keys:
+                raise ValueError(f"Write refused: {method} {route} may only set {sorted(keys)}.")
+            if "importance" in body and body["importance"] not in ("normal", "high"):
+                raise ValueError("Write refused: importance must be 'normal' or 'high'.")
+            if "isRead" in body and not isinstance(body["isRead"], bool):
+                raise ValueError("Write refused: isRead must be true or false.")
+            if "destinationId" in body and (not isinstance(body["destinationId"], str)
+                                            or body["destinationId"].lower() in FORBIDDEN_DESTINATIONS):
+                raise ValueError("Write refused: messages are never moved to Deleted Items, Junk Email, "
+                                 "Sent Items, Drafts or Outbox.")
+            if "displayName" in body and not str(body["displayName"]).strip():
+                raise ValueError("Write refused: a folder needs a name.")
+            return
+    raise ValueError(f"Write refused: {method} {route} is not something this server does.")
+
+
+def _write_url(path: str) -> str:
+    """Message writes carry a small $select, checked like any message request."""
+    url = "/" + path.lstrip("/")
+    if _MESSAGE_PATH.search(url):
+        url += "?$select=" + WRITE_SELECT
+    check_request(url)
+    return url
 
 
 def _wait(resp_headers, attempt: int) -> float:
@@ -150,6 +192,34 @@ class GraphClient:
             check_request("/" + url.lstrip("/"))
             reqs.append({"id": str(it["id"]), "method": "GET", "url": "/" + url.lstrip("/"),
                          "headers": {"Prefer": IMMUTABLE}})
+        return self._run_batch(reqs)
+
+    # ---------------------------------------------------------------- writes (closed list)
+
+    def write(self, method: str, path: str, body: dict) -> dict:
+        """One write from the closed list (check_write). Returns Graph's answer, if any."""
+        check_write(method, path, body)
+        return self._send(method, self._url(_write_url(path)), json=body, prefer=("return=minimal",))
+
+    def write_batch(self, items: list[dict]) -> dict[str, dict]:
+        """Writes through $batch, at most 20 per call. items: {"id", "method", "url", "body"}. Every
+        item is checked before anything is sent. Returns id -> {"status", "error"?}: the answer's body
+        is not kept (only a failure's code and message)."""
+        reqs = []
+        for it in items:
+            check_write(it["method"], it["url"], it["body"])
+            reqs.append({"id": str(it["id"]), "method": it["method"], "url": _write_url(it["url"]),
+                         "body": it["body"], "headers": {"Prefer": f"{IMMUTABLE}, return=minimal",
+                                                         "Content-Type": "application/json"}})
+        out = {}
+        for rid, r in self._run_batch(reqs).items():
+            item = {"status": r["status"]}
+            if r["status"] >= 400:
+                item["error"] = str(_error_from(r["status"], r["body"]))
+            out[rid] = item
+        return out
+
+    def _run_batch(self, reqs: list[dict]) -> dict[str, dict]:
         out: dict[str, dict] = {}
         for i in range(0, len(reqs), MAX_BATCH):
             pending = reqs[i:i + MAX_BATCH]

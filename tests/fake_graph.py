@@ -3,7 +3,11 @@
 Speaks the parts of Microsoft Graph the sync uses: well-known folder lookups, the folder tree,
 per-folder message delta (pages with $skiptoken, delta links with $deltatoken, Prefer
 odata.maxpagesize), $batch, GET me/messages/{id} and the master category list. Every message
-request is checked for a safe $select and the immutable-id Prefer header. Generic data only."""
+request is checked for a safe $select and the immutable-id Prefer header. Generic data only.
+
+Writes (the closed list of graph.check_write): PATCH a message's isRead/importance, POST move, create a
+child folder, rename a folder. `fail` makes chosen messages fail their writes; `throttle_once` answers
+429 the first time a message is written."""
 
 import itertools
 import json
@@ -52,6 +56,10 @@ class FakeOutlook:
         self.calls: list[dict] = []
         self.expired: set[str] = set()      # folders whose delta token answers 410 once
         self.partial: dict[str, list] = {}   # message id -> only these fields in its next delta item
+        self.writes: list[tuple] = []        # (method, path, body) of every write that reached the mailbox
+        self.fail: dict[str, tuple[int, str]] = {}   # message id -> (status, code) for its writes
+        self.throttle_once: set[str] = set()
+        self._new_ids = itertools.count(1)
         for wk, name in (("inbox", "Inbox"), ("sentitems", "Sent Items"), ("drafts", "Drafts"),
                          ("junkemail", "Junk Email"), ("deleteditems", "Deleted Items"), ("archive", "Archive"),
                          ("searchfolders", "Search Folders")):
@@ -113,14 +121,62 @@ class FakeOutlook:
                            "json": json})
         if method == "POST" and url == BASE + "/$batch":
             out = []
+            assert len(json["requests"]) <= graph.MAX_BATCH
             for req in json["requests"]:
-                assert req["method"] == "GET" and 'IdType="ImmutableId"' in req["headers"]["Prefer"]
-                status, body = self._get(BASE + req["url"], {}, "")
+                assert 'IdType="ImmutableId"' in req["headers"]["Prefer"]
+                if req["method"] == "GET":
+                    status, body = self._get(BASE + req["url"], {}, "")
+                else:
+                    assert "return=minimal" in req["headers"]["Prefer"]
+                    status, body = self._write(req["method"], BASE + req["url"], req["body"])
                 out.append({"id": req["id"], "status": status, "body": body})
             return Resp(200, {"responses": out})
+        if method in ("PATCH", "POST"):
+            status, body = self._write(method, url, json)
+            return Resp(status, body)
         assert method == "GET", method
         status, body = self._get(url, params or {}, headers.get("Prefer", ""))
         return Resp(status, body)
+
+    def _folder_id(self, ref):
+        return next((f for f, x in self.folders.items() if x["wk"] == ref), ref)
+
+    def _write(self, method, url, body):
+        parts = urlsplit(url)
+        path = parts.path[len(urlsplit(BASE).path) + 1:]
+        seg = path.split("/")
+        graph.check_write(method, path, body)   # the client must never send anything else
+        if seg[1] == "messages":
+            q = parse_qs(parts.query)
+            assert q.get("$select") == [graph.WRITE_SELECT], url
+            mid = seg[2]
+            if mid in self.throttle_once:
+                self.throttle_once.discard(mid)
+                return 429, {"error": {"code": "TooManyRequests"}}
+            if mid in self.fail:
+                status, code = self.fail[mid]
+                return status, {"error": {"code": code, "message": "refused by the fake"}}
+            if mid not in self.msgs:
+                return 404, {"error": {"code": "ErrorItemNotFound"}}
+            if method == "PATCH":
+                self.update(mid, **body)
+            else:
+                dest = self._folder_id(body["destinationId"])
+                if dest not in self.folders:
+                    return 404, {"error": {"code": "ErrorItemNotFound"}}
+                self.move(mid, dest)
+            self.writes.append((method, path, dict(body)))
+            return 204, {}
+        if method == "POST":   # me/mailFolders/{parent}/childFolders
+            parent = self._folder_id(seg[2])
+            fid = f"F-new{next(self._new_ids)}"
+            self.add_folder(fid, body["displayName"], parent=parent)
+            self.writes.append((method, path, dict(body)))
+            return 201, {"id": fid, "displayName": body["displayName"]}
+        fid = self._folder_id(seg[2])                # PATCH me/mailFolders/{id}
+        self.folders[fid]["name"] = body["displayName"]
+        self.writes.append((method, path, dict(body)))
+        return 200, {}
 
     def _folder_json(self, fid):
         f = self.folders[fid]
@@ -168,9 +224,10 @@ class FakeOutlook:
             fid = next((f for f, x in self.folders.items() if x["wk"] == seg[2]), seg[2])
             if fid not in self.folders:
                 return 404, {"error": {"code": "ErrorItemNotFound"}}
-            return 200, {"id": fid}
+            return 200, {"id": fid, "displayName": self.folders[fid]["name"]}
         if len(seg) == 4 and seg[3] == "childFolders":
-            return 200, {"value": [self._folder_json(f) for f, x in self.folders.items() if x["parent"] == seg[2]]}
+            parent = self._folder_id(seg[2])
+            return 200, {"value": [self._folder_json(f) for f, x in self.folders.items() if x["parent"] == parent]}
         if len(seg) == 3 and seg[1] == "messages":
             if seg[2] not in self.msgs:
                 return 404, {"error": {"code": "ErrorItemNotFound"}}
