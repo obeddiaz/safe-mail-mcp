@@ -99,7 +99,7 @@ pendiente. El detalle técnico de cada paso está en su commit (`git show <commi
   existían.
 - `index_status` desglosa por carpeta: inbox, archived, sent, drafts, trash y spam (suman el total).
 
-### Paso 6: enlaces (`<commit>`)
+### Paso 6: enlaces (`b43d6cf`)
 - Los resultados de `search`, y los ejemplos de `preview_action` y `merge_labels`, incluyen
   `thread_id` y `url`, que abre la conversación en Gmail web.
 - El enlace usa la dirección del buzón (`/mail/u/<dirección>/`), que el servidor obtiene al
