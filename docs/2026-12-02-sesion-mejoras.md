@@ -26,6 +26,7 @@ pendiente. El detalle técnico de cada paso está en su commit (`git show <commi
 | Repositorio `safe-mail-mcp` en GitHub (público); paquete `safe_mail_mcp`, comando `safe-mail-mcp` con alias `email-mcp` | Nombre que no depende del proveedor (Outlook vendrá después). El alias evita romper el Pi. |
 | Los contenedores, carpetas y datos del Pi conservan el nombre `email-mcp` | No romper Nginx Proxy Manager ni perder el índice o el token. |
 | **Sin funciones para borrar ni mandar a la papelera** (se descartó el paso 8 y `delete_label`) | Decisión del usuario: el servidor no debe ser destructivo. |
+| **Sin desuscripción** (se descartó el paso 7) | Decisión del usuario. Las reglas ya archivan la publicidad; el servidor no hace peticiones a terceros. |
 | Las reglas viven en la base de datos y se editan desde el chat; ninguna está en el código | Que sean dinámicas, y no publicar en el repo qué servicios usa el usuario. |
 | Las reglas iniciales del usuario quedaron en `~/.config/email-mcp/rules-starting-set.json` (fuera del repo) | Respaldo privado; se importan con `rules import`. |
 | `run_rules` es siempre una vista previa (no existe `dry_run=false`) | Que `apply_action` siga siendo la única forma de cambiar el buzón. |
@@ -119,8 +120,8 @@ pendiente. El detalle técnico de cada paso está en su commit (`git show <commi
 
 | Paso | Qué cubrirá |
 |---|---|
-| 7. Desuscribirse | `unsubscribe(remitente \| plan_id)`: baja con un clic (RFC 8058) cuando el remitente la ofrece y está firmada con DKIM; si no, devolver el enlace o `mailto:` para que el usuario lo haga. Vista previa y confirmación; cada intento queda registrado; no se puede deshacer. Solo URLs `https`, sin redirecciones y sin direcciones de red privadas (el servidor está en casa). |
 | 9. Resumen | `digest(since)`: correos nuevos en Jobs/Recruiters, Security, Finance y Review desde la última revisión, compacto para una tarea programada. |
+| ~~7. Desuscribirse~~ | Descartado. |
 | ~~8. Papelera~~ | Descartado. |
 
 ## Cómo desplegar estos cambios en el Pi
