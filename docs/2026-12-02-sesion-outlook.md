@@ -73,7 +73,22 @@ a ambos correos o solo a uno:
   categorías.
 - 27 tests nuevos con MSAL y HTTP simulados (230 en total).
 
+### Resultado (M1 terminado)
+
+- `auth outlook` funcionó en el PC con los tres permisos. Microsoft no lista `offline_access` en la
+  respuesta aunque sí entrega el token de renovación; el comando ahora comprueba el token guardado
+  (commit 95757d8).
+- `outlook-check` respondió todo (detalle en el plan, Handoff notes):
+  - Los IDs inmutables funcionan con delta y `$batch`.
+  - Las cabeceras se pueden pedir directamente en la consulta delta.
+  - Existe la carpeta Archivo.
+  - Hay 58 carpetas personalizadas muy usadas y casi ninguna categoría.
+  - El `webLink` no usa el ID inmutable, así que hay que guardarlo por mensaje.
+  - Cada mensaje trae un único Authentication-Results de Microsoft (spf, dkim, dmarc, compauth).
+- Se corrigió la tabla de equivalencias Gmail → Outlook.
+
 ### Pendiente
 
-- Que el dueño ejecute `auth outlook` y `outlook-check` y pegue el resultado; registrar las respuestas
-  en el plan y corregir la tabla de equivalencias Gmail → Outlook si hace falta.
+- Decidir antes de M3/M4: en Outlook el dueño organiza con carpetas; ¿una regla que "etiqueta" debe asignar
+  una categoría o mover a la carpeta con ese nombre?
+- En el Pi: poner `OUTLOOK_CLIENT_ID` en `.env` e iniciar sesión allí (o copiar la caché).

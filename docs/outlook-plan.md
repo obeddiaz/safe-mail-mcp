@@ -16,7 +16,7 @@ principles and tools as Gmail. Written so each milestone can run in a fresh Clau
 | Milestone | State | Commit | Notes |
 |---|---|---|---|
 | M0 Provider layer | done | da83a50 | Gmail unchanged (tests untouched, real-index outputs identical) |
-| M1 Outlook login + Graph check | in progress | 4b06e33 | Code done; waiting for the owner's `auth outlook` + `outlook-check` output |
+| M1 Outlook login + Graph check | done | 4b06e33, 95757d8 | Sign-in works on the PC; check results in Handoff notes; mapping table corrected |
 | M2 Outlook sync, index_status, search | todo | | |
 | M3 sender_stats, rules preview, digest | todo | | |
 | M4 Changes: categories, archive, read; apply/undo | todo | | |
@@ -83,9 +83,33 @@ reuse it for Outlook-independent shared behavior.
   to Archive) and must keep them that narrow. `GraphError(status, code, message)` → readable ToolError.
 - `outlook_check.py`: the report for "Things to verify early". The no-ImmutableId comparison is the only
   place that calls Graph without the client (a GET, on purpose).
-- Still to do in M1: the owner runs `safe-mail-mcp auth outlook` and `safe-mail-mcp outlook-check`
-  (PC: `OUTLOOK_CLIENT_ID=... uv run ...`; Pi: `docker compose exec email-mcp ...`) and pastes the output;
-  then record the answers here and correct the mapping table.
+- Sign-in done on the PC (2026-12-02): all three scopes granted, refresh token saved, cache 0600.
+  Microsoft does **not** list `offline_access` in the returned scopes; the CLI now checks for a saved
+  refresh token instead (95757d8). The Pi still needs `OUTLOOK_CLIENT_ID` in `.env` and its own
+  `auth outlook` (or a copy of `outlook_token_cache.json` into `data/`, owned by 10001, 0600).
+
+#### `outlook-check` results (real account, 2026-12-02; counts only)
+
+| # | Question | Answer | Consequence |
+|---|---|---|---|
+| 1 | ImmutableId with delta and `$batch` | **Yes.** List and delta ids have the same format (base64url, 68 chars); 5/5 ids differ without the header (so it is honored); `$batch` GETs by those ids returned the same ids 15/15. | Index and undo can key on immutable ids. Keep the per-request `Prefer` inside `$batch` (already done). |
+| 2 | `internetMessageHeaders` in delta | **Yes**, in delta (10/10) and in plain lists (10/10). ~60 headers per message. A `$batch` of 20 single-message header reads took ~1–2 s. | M2 selects headers in the delta query itself; no separate header fetch. Use a moderate `odata.maxpagesize` (headers make pages heavy). |
+| 3 | `outlookCategory.displayName` renamable | **Not tried** (it is a write). Graph docs: the name cannot be changed after creation (only the color). 6 master categories exist; 0 of 200 recent inbox messages have a category. | Rename for Outlook = new category + reassign messages; the old category stays (never deleted). |
+| 4 | Folders | 68 folders. **Archive exists** (10 items). Inbox 48,527 (39,306 unread), Sent 672, Drafts 18, Junk 424, Deleted 1,666; Outbox, Conversation History, Clutter, Scheduled exist and are empty. **58 custom folders** (mostly depth 1, i.e. sub-folders; ~12,000 messages; the largest 2,670), none hidden. 63,637 messages in total. | The owner organizes Outlook with **folders**, not categories: folder pseudo-labels are essential, and how rule labels map (category vs folder) must be decided before M3/M4 (open question below). Full sync ≈ 64k messages. |
+| 5 | `webLink` format | `https://outlook.live.com/owa/?ItemID=<base64, 68 chars>&exvsurl=1&viewmodel=ReadMessageItem`. The ItemID is **not** the immutable id. | Store `webLink` per message (additive column) and refresh it whenever delta reports the message (a move re-adds it in the new folder); do not build links from the immutable id. |
+| 6 | Authentication-Results | Exactly **one** header per message (Microsoft's own; it does not start with a mechanism token). Mechanisms: `spf`, `dkim` (sometimes several), `dmarc`, `compauth`. Values seen: `pass`, `fail`, `bestguesspass`. Inbox 40/40 and Junk 20/20 have it; also `Received-SPF`, `X-MS-Exchange-Organization-SCL`, `X-MS-Exchange-Organization-AuthAs` on all; `List-Unsubscribe` 35/40 inbox, 18/20 junk; `List-Id` 2/40 inbox, 14/20 junk; `ARC-Authentication-Results` 2/20 junk. | Gmail's parser (first header, `findall` of `mech=result`) works unchanged; `dmarc=bestguesspass` is not a failure. Optional extras for M3: `compauth=fail` and SCL as spam signals. |
+
+Other fields (200 inbox / 50 sent): `importance` always `normal`, flags all `notFlagged`, `inferenceClassification`
+present (inbox: 191 other / 9 focused), `conversationId` present, `toRecipients` present on all sent mail.
+The whole check made 30 Graph requests in ~22 s, with no throttling.
+
+**Recommendation recorded for `IMPORTANT`**: map to `importance = high` (flags are the user's own
+follow-ups; both are unused today). **Focused/Other** (`inferenceClassification`) is available and could
+play the role of Gmail categories (e.g. a pseudo-label); decide in M2.
+
+**Open question for the owner (before M3/M4)**: in Outlook the owner uses folders. Should a rule's
+`add_labels` in Outlook mean "assign category" (as planned; folders stay as they are), or "move to the folder
+with that name" (one folder per message, so only one such label per rule; undo moves back)?
 
 ---
 
@@ -113,14 +137,15 @@ reuse it for Outlook-independent shared behavior.
 | `SPAM` / `TRASH` | labels, indexed, excluded by default | Junk Email / Deleted Items folders, same treatment |
 | User labels | `Label_*` ids | categories (by display name); index ids like `Cat:<name>` |
 | `UNREAD` | label | `isRead = false` |
-| `IMPORTANT` | label | `importance = high` (and/or flag; decide in M1) |
-| Custom folders | n/a | pseudo-label per folder (e.g. `Folder:<id>`), so moves are visible |
-| `auth_fail`, newsletter | headers | `internetMessageHeaders`: Authentication-Results, List-Unsubscribe, List-Id, Precedence |
+| `IMPORTANT` | label | `importance = high` (recommended in M1; flags left to the user) |
+| Custom folders | n/a | pseudo-label per folder (e.g. `Folder:<id>`), so moves are visible. The owner has 58, used heavily (M1) |
+| `auth_fail`, newsletter | headers | `internetMessageHeaders`, selected in the delta query itself: one Microsoft Authentication-Results (spf, dkim, dmarc, compauth), List-Unsubscribe, List-Id, Precedence; SCL header available |
 | `user_wrote_to_them` | SENT recipients | Sent Items recipients |
 | Thread | `threadId` | `conversationId` |
-| Web link | `mail.google.com/mail/u/<addr>/#all/<thread>` | Graph `webLink` property (metadata) |
+| Gmail categories | `CATEGORY_*` | none; `inferenceClassification` (focused/other) is the closest (decide in M2) |
+| Web link | `mail.google.com/mail/u/<addr>/#all/<thread>` | Graph `webLink` (`outlook.live.com/owa/?ItemID=…`), stored per message; its ItemID is not the immutable id, so refresh it when the message moves |
 | Filters | Gmail filters: no order, search syntax only | `messageRules`: ordered `sequence`, `stopProcessingRules`, `headerContains` (List-Unsubscribe rules may convert) |
-| Rename label | `labels.patch` | category display name is probably read-only: rename = new category + move messages; old one stays (verify in M1) |
+| Rename label | `labels.patch` | category display name is read-only (Graph docs; not tried): rename = new category + reassign messages; old one stays |
 
 ## Things to verify early (M1)
 
