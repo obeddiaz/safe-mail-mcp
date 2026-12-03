@@ -443,6 +443,30 @@ def list_rules() -> dict:
     }
 
 
+def describe_rules(with_counts: bool = False) -> dict:
+    """Saved rules in plain language, in the order they run. with_counts=true also says how many
+    indexed messages each rule matches and would change right now (a dry run over the whole index)."""
+    con = store.connect()
+    all_rules = rules.load(con)
+    counts = {}
+    if with_counts and all_rules:
+        counts = {r["rule_id"]: r for r in rules.run(con, since="all", sample=0)["report"]}
+    out = []
+    for i, r in enumerate(all_rules, 1):
+        item = {"order": i, "name": r.name, "rule_id": r.id, "priority": r.priority,
+                "description": rules.describe(con, r)}
+        if r.id in counts:
+            item["matches_now"] = counts[r.id]["matched"]
+            item["would_change_now"] = counts[r.id]["will_change"]
+        out.append(item)
+    return {
+        "rules": out,
+        "how_it_works": "Rules run top to bottom; a message taken by a rule that stops processing is not seen by "
+                        "the rules below it. Running rules is always a preview; nothing changes until a plan is applied.",
+        "auto_preview_after_sync": store.get_state(con, "rules.auto_preview") == "1",
+    }
+
+
 def delete_rule(rule_id: str) -> dict:
     """Deletes a saved rule definition (by id or name). Never touches mail. The returned rule can be
     passed back to save_rule to restore it."""
@@ -509,7 +533,7 @@ _WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHi
 READ_TOOLS = [
     (index_status, _RO), (list_labels, _RO), (search, _RO), (sender_stats, _RO),
     (list_actions, _RO), (preview_action, _LOCAL_ONLY), (gmail_sync, _LOCAL_ONLY),
-    (list_rules, _RO), (run_rules, _LOCAL_ONLY), (save_rule, _LOCAL_ONLY), (delete_rule, _LOCAL_ONLY),
+    (list_rules, _RO), (describe_rules, _RO), (run_rules, _LOCAL_ONLY), (save_rule, _LOCAL_ONLY), (delete_rule, _LOCAL_ONLY),
     (set_rules_auto_preview, _LOCAL_ONLY), (export_rules, _RO), (import_rules, _LOCAL_ONLY),
 ]
 WRITE_TOOLS = [(create_labels, _WRITE), (apply_action, _WRITE), (undo_action, _WRITE)]

@@ -19,22 +19,8 @@ from pydantic import BaseModel, Field
 from . import gmail, query, store
 from .sanitize import clean
 
-# Codes: the user's terms (code, verification, OTP, one-time) only inside phrases that real code
-# e-mails use. Bare "code" / "your code" / "verification" match promos, webinars and blog posts.
-CODES_RE = (
-    r"\b(otp|one[- ]time (pass(word|code)?|code|pin)|"
-    r"(security|login|log[- ]in|sign[- ]in|access|confirmation|authentication|2fa|verification|one[- ]time) code|"
-    r"\d{4,8} is your( \w+)? code|"
-    r"(e-?mail|account|identity|login|sign[- ]in|2-step|two[- ]step|2fa) verification|"
-    r"verification (code|required|needed|link|pending)|verify your (e-?mail|account|identity|login)|"
-    r"c[oó]digo de (verificaci[oó]n|seguridad|acceso|confirmaci[oó]n)|"
-    r"verificaci[oó]n (de|en) dos pasos|verifica tu (correo|cuenta))\b"
-)
-SECURITY_RE = (
-    r"\b(password|contraseña|security alert|alerta de seguridad|new sign[- ]in|"
-    r"nuevo inicio de sesi[oó]n|inicio de sesi[oó]n detectado|sign[- ]in (attempt|detected)|"
-    r"account deletion|delete your account|eliminaci[oó]n de (tu|la) cuenta)\b"
-)
+CODES_RE = query.CODES_RE
+SECURITY_RE = query.SECURITY_RE
 _GUARD = re.compile(f"{CODES_RE}|{SECURITY_RE}", re.IGNORECASE)
 
 PROTECTED_TARGETS = ("cleanup", "suspicious")      # guard 1: label names (and their sub-labels)
@@ -153,6 +139,96 @@ def _walk_filters(f: query.Filters) -> None:
 def missing_labels(con, rule: Rule) -> list[str]:
     by_id, by_name = query.label_maps(con)
     return [x for x in rule.add_labels + rule.remove_labels if x not in by_id and x.strip().lower() not in by_name]
+
+
+# ---------------------------------------------------------------- description
+
+_PRESET_TEXT = {"codes": "subject looks like a login/verification code",
+                "security": "subject looks like a security notice (password, new sign-in, security alert, account deletion)"}
+
+
+def _quote(items) -> str:
+    return ", ".join(f'"{x}"' for x in items)
+
+
+def describe_filters(f: query.Filters) -> str:
+    """Plain-language version of a filter, e.g. 'sender domain is a.com AND subject contains "x"'."""
+    parts: list[str] = []
+    if f.from_addr:
+        parts.append(f"sender is {_quote(f.from_addr)}" if len(f.from_addr) > 1 else f'sender is "{f.from_addr[0]}"')
+    if f.from_domain:
+        parts.append(f"sender domain is {_quote(f.from_domain)} (or a subdomain)")
+    if f.subject_contains:
+        parts.append(f'subject contains "{f.subject_contains}"')
+    if f.subject_any:
+        parts.append(f"subject contains any of {_quote(f.subject_any)}")
+    if f.subject_preset:
+        parts.append(_PRESET_TEXT[f.subject_preset])
+    if f.subject_regex:
+        preset = next((k for k, v in query.SUBJECT_PRESETS.items() if v == f.subject_regex), None)
+        parts.append(_PRESET_TEXT[preset] if preset else f"subject matches the pattern /{f.subject_regex}/")
+    if f.has_label:
+        parts.append(f'has label "{f.has_label}"')
+    if f.not_label:
+        parts.append(f'does not have label "{f.not_label}"')
+    if f.category:
+        parts.append(f"Gmail category is {' or '.join(f.category)}")
+    if f.no_user_labels is not None:
+        parts.append("has no labels of yours" if f.no_user_labels else "already has one of your labels")
+    if f.in_inbox is not None:
+        parts.append("is in the inbox" if f.in_inbox else "is archived")
+    if f.unread is not None:
+        parts.append("is unread" if f.unread else "is read")
+    if f.after:
+        parts.append(f"date on or after {f.after}")
+    if f.before:
+        parts.append(f"date before {f.before}")
+    if f.has_list_unsubscribe is not None:
+        parts.append("has an unsubscribe link (newsletter/marketing)" if f.has_list_unsubscribe else "has no unsubscribe link")
+    if f.bulk is not None:
+        parts.append("is bulk/automated mail" if f.bulk else "is not bulk mail")
+    if f.auth_fail is not None:
+        parts.append("FAILS sender authentication (possible spoofing)" if f.auth_fail else "passes sender authentication")
+    if f.gmail_query:
+        parts.append(f'Gmail search "{f.gmail_query}" finds it')
+    if f.ids:
+        parts.append(f"is one of {len(f.ids)} specific messages")
+    if f.any_of:
+        alts = [describe_filters(a) for a in f.any_of]
+        parts.append(alts[0] if len(alts) == 1 else "(" + ") OR (".join(alts) + ")")
+    text = " AND ".join(parts) or "any message"
+    if f.exclude:
+        text += f", EXCEPT when {describe_filters(f.exclude)}"
+    return text
+
+
+def describe(con, rule: Rule) -> str:
+    actions = []
+    if rule.add_labels:
+        actions.append(f"label it {_quote(rule.add_labels)}")
+    if rule.remove_labels:
+        actions.append(f"remove label {_quote(rule.remove_labels)}")
+    if rule.mark_important:
+        actions.append("mark it important")
+    if rule.mark_read:
+        actions.append("mark it read")
+    actions.append("archive it" if rule.archive else "leave it in the inbox")
+    text = f"If {describe_filters(rule.filters)}: {', '.join(actions)}."
+    if rule.stop_processing:
+        text += " Later rules skip these messages."
+    notes = []
+    if any(_is_named(x, PROTECTED_TARGETS) for x in rule.add_labels):
+        notes.append("never touches senders you have written to")
+    if rule.archive:
+        notes.append("never archives security notices or login codes")
+    missing = missing_labels(con, rule)
+    if missing:
+        notes.append(f"SKIPPED until these labels exist: {_quote(missing)}")
+    if not rule.enabled:
+        notes.append("DISABLED")
+    if notes:
+        text += " (" + "; ".join(notes) + ")"
+    return text
 
 
 # ---------------------------------------------------------------- evaluation

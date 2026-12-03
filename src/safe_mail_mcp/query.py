@@ -2,6 +2,7 @@
 
 import itertools
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -12,6 +13,25 @@ AUTH_FAIL_SQL = "(m.dmarc='fail' OR (m.spf IN ('fail','softfail') AND m.dkim<>'p
 CATEGORIES = {"primary": "CATEGORY_PERSONAL", "personal": "CATEGORY_PERSONAL", "social": "CATEGORY_SOCIAL",
               "promotions": "CATEGORY_PROMOTIONS", "updates": "CATEGORY_UPDATES", "forums": "CATEGORY_FORUMS"}
 
+# Codes: the user's terms (code, verification, OTP, one-time) only inside phrases that real code
+# e-mails use. Bare "code" / "your code" / "verification" match promos, webinars and blog posts.
+CODES_RE = (
+    r"\b(otp|one[- ]time (pass(word|code)?|code|pin)|"
+    r"(security|login|log[- ]in|sign[- ]in|access|confirmation|authentication|2fa|verification|one[- ]time) code|"
+    r"\d{4,8} is your( \w+)? code|"
+    r"(e-?mail|account|identity|login|sign[- ]in|2-step|two[- ]step|2fa) verification|"
+    r"verification (code|required|needed|link|pending)|verify your (e-?mail|account|identity|login)|"
+    r"c[oó]digo de (verificaci[oó]n|seguridad|acceso|confirmaci[oó]n)|"
+    r"verificaci[oó]n (de|en) dos pasos|verifica tu (correo|cuenta))\b"
+)
+SECURITY_RE = (
+    r"\b(password|contraseña|security alert|alerta de seguridad|new sign[- ]in|"
+    r"nuevo inicio de sesi[oó]n|inicio de sesi[oó]n detectado|sign[- ]in (attempt|detected)|"
+    r"account deletion|delete your account|eliminaci[oó]n de (tu|la) cuenta)\b"
+)
+# Named patterns, so a rule can say "looks like a login code" without spelling out the regex.
+SUBJECT_PRESETS = {"codes": CODES_RE, "security": SECURITY_RE}
+
 
 class Filters(BaseModel):
     from_domain: list[str] | None = Field(None, description="Dominios del remitente; incluye subdominios (amazon.com cubre mail.amazon.com)")
@@ -19,6 +39,7 @@ class Filters(BaseModel):
     subject_contains: str | None = Field(None, description="Texto contenido en el asunto (índice local)")
     subject_any: list[str] | None = Field(None, description="Subject contains ANY of these texts (case-insensitive)")
     subject_regex: str | None = Field(None, description="Python regular expression matched against the subject, case-insensitive (local index only; cannot become a Gmail filter)")
+    subject_preset: Literal["codes", "security"] | None = Field(None, description="Built-in subject pattern: 'codes' = login/verification codes and OTPs; 'security' = password changes, security alerts, new sign-ins, account deletion (English and Spanish)")
     has_label: str | None = Field(None, description="Nombre o ID de etiqueta que debe tener")
     not_label: str | None = Field(None, description="Nombre o ID de etiqueta que NO debe tener")
     category: list[str] | None = Field(None, description="Gmail inbox category, any of: primary, social, promotions, updates, forums")
@@ -102,6 +123,9 @@ def _conditions(con, f: Filters) -> tuple[list[str], list]:
         store.check_regex(f.subject_regex)
         w.append("regexp(?, m.subject)")
         p.append(f.subject_regex)
+    if f.subject_preset:
+        w.append("regexp(?, m.subject)")
+        p.append(SUBJECT_PRESETS[f.subject_preset])
     if f.has_label:
         w.append("instr(m.labels, ?)>0")
         p.append(f",{resolve_label(con, f.has_label)},")

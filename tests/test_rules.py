@@ -290,10 +290,10 @@ SAMPLE_RULES = [
     {"name": "Suspicious", "priority": 10, "filters": {"auth_fail": True, "from_domain": ["sketchy.example"]},
      "add_labels": ["Suspicious"], "archive": True, "mark_read": True},
     {"name": "Review", "priority": 20, "filters": {"auth_fail": True}, "add_labels": ["Review"], "archive": True},
-    {"name": "Security/Codes", "priority": 30, "filters": {"subject_regex": rules.CODES_RE},
+    {"name": "Security/Codes", "priority": 30, "filters": {"subject_preset": "codes"},
      "add_labels": ["Security/Codes"]},
     {"name": "Security", "priority": 40, "filters": {"any_of": [
-        {"from_domain": ["accounts.example"]}, {"subject_regex": rules.SECURITY_RE}]},
+        {"from_domain": ["accounts.example"]}, {"subject_preset": "security"}]},
      "add_labels": ["Security"]},
     {"name": "Jobs/Recruiters", "priority": 50, "filters": {"any_of": [
         {"from_addr": ["inmail@social.example"]}, {"from_domain": ["ats.example"]}]},
@@ -391,3 +391,48 @@ def test_import_saves_nothing_if_one_rule_is_invalid(con):
 def test_import_warns_about_missing_labels(con):
     out = server.import_rules([rules.Rule(name="x", filters=Filters(from_domain=["x.example"]), add_labels=["Nope"])])
     assert out["added"] == ["x"] and "create_labels" in out["warning"]
+
+
+# ---------------------------------------------------------------- presets and descriptions
+
+def test_subject_preset_matches_like_the_pattern(con, add_msg):
+    add_msg("c", subject="Your verification code is 1")
+    add_msg("s", subject="Security alert")
+    add_msg("p", subject="Use promo code X")
+    assert ids_of(con, Filters(subject_preset="codes")) == {"c"}
+    assert ids_of(con, Filters(subject_preset="security")) == {"s"}
+
+
+def test_describe_rules_reads_like_a_sentence(con, rule_set):
+    d = {r["name"]: r["description"] for r in server.describe_rules()["rules"]}
+    assert d["Suspicious"] == (
+        'If sender domain is "sketchy.example" (or a subdomain) AND FAILS sender authentication (possible spoofing): '
+        'label it "Suspicious", mark it read, archive it. Later rules skip these messages. '
+        "(never touches senders you have written to; never archives security notices or login codes)"
+    )
+    assert d["Security/Codes"].startswith("If subject looks like a login/verification code: label it")
+    assert "leave it in the inbox" in d["Security/Codes"]
+    assert '(sender is "inmail@social.example") OR (sender domain is "ats.example" (or a subdomain))' in d["Jobs/Recruiters"]
+    assert 'EXCEPT when sender is "support@junkshop.example"' in d["Cleanup"]
+    assert 'subject contains any of "billing", "invoice"' in d["Finance"]
+    assert "Gmail category is promotions AND has an unsubscribe link" in d["Promos"]
+
+
+def test_describe_recognises_a_preset_written_as_regex(con):
+    f = Filters(subject_regex=rules.CODES_RE)
+    assert rules.describe_filters(f) == "subject looks like a login/verification code"
+
+
+def test_describe_flags_disabled_and_missing_labels(con):
+    server.save_rule(rule(name="x", enabled=False, filters=Filters(from_domain=["a.example"]), add_labels=["Nope"]))
+    text = server.describe_rules()["rules"][0]["description"]
+    assert 'SKIPPED until these labels exist: "Nope"' in text and "DISABLED" in text
+
+
+def test_describe_rules_with_counts(con, add_msg, rule_set):
+    add_msg("m", from_addr="updates@social.example")
+    add_msg("n", from_addr="updates@social.example", labels=("Label_100",))
+    by_name = {r["name"]: r for r in server.describe_rules(with_counts=True)["rules"]}
+    assert by_name["Notifications"]["matches_now"] == 2
+    assert by_name["Promos"]["matches_now"] == 0
+    assert "matches_now" not in server.describe_rules()["rules"][0]
