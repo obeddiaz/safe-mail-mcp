@@ -15,4 +15,4 @@ RUN useradd --system --uid 10001 --no-create-home app
 USER 10001
 ENV EMAIL_MCP_HOME=/data PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
 
-CMD ["email-mcp", "serve", "--http"]
+CMD ["safe-mail-mcp", "serve", "--http"]

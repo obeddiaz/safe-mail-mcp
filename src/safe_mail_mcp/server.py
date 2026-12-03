@@ -1,11 +1,14 @@
 """Servidor MCP: organizar correo usando solo metadatos."""
 
+import functools
 import secrets
 import time
 from collections import Counter
 from datetime import datetime
 
+from googleapiclient.errors import HttpError
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
@@ -69,7 +72,7 @@ def _resolve_label(con, name_or_id: str) -> str:
         return name_or_id
     lid = by_name.get(name_or_id.strip().lower())
     if not lid:
-        raise ValueError(f"La etiqueta '{clean(name_or_id, 80)}' no existe. Créala con create_labels.")
+        raise ValueError(f"Label '{clean(name_or_id, 80)}' does not exist; create it with create_labels.")
     return lid
 
 
@@ -153,6 +156,65 @@ def _row_out(r, by_id) -> dict:
         "newsletter": bool(r["list_unsubscribe"]),
         "auth": f'spf={r["spf"] or "?"} dkim={r["dkim"] or "?"} dmarc={r["dmarc"] or "?"}',
     }
+
+
+# ---------------------------------------------------------------- plans
+
+def _create_plan(con, description: str, groups: list[dict], kind: str = "labels") -> str:
+    """Stores a plan without touching Gmail. Each group gives its own messages their own changes;
+    a message may appear in only one group, so a plan never asks for conflicting changes."""
+    seen: set[str] = set()
+    for g in groups:
+        if set(g["add"]) & set(g["remove"]):
+            raise ValueError("The same label cannot be added and removed at once.")
+        dup = seen & set(g["ids"])
+        if dup:
+            raise ValueError(f"{len(dup)} message(s) appear in more than one group of the plan.")
+        seen |= set(g["ids"])
+    plan_id = secrets.token_hex(4)
+    con.execute(
+        "INSERT INTO plans(id,created,account,description,ids,add_labels,remove_labels,kind,groups) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        (plan_id, int(time.time()), gmail.ACCOUNT, clean(description, 200),
+         store.dumps(sorted(seen)), "[]", "[]", kind, store.dumps(groups)),
+    )
+    con.commit()
+    return plan_id
+
+
+def _plan_groups(plan) -> list[dict]:
+    if plan["groups"]:
+        return store.loads(plan["groups"])
+    # Plans created before groups existed: one group for every message.
+    return [{"ids": store.loads(plan["ids"]), "add": store.loads(plan["add_labels"]),
+             "remove": store.loads(plan["remove_labels"])}]
+
+
+def _apply_label_groups(svc, con, groups: list[dict]) -> tuple[dict, int, int]:
+    """Applies label groups. Records only the changes that really happen, so undo is exact.
+    Returns (changes, messages_changed, messages_already_in_target_state)."""
+    changes: dict = {"add": {}, "remove": {}}
+    touched_total = unchanged = 0
+    for g in groups:
+        add, rem = g["add"], g["remove"]
+        current = store.get_labels_of(con, gmail.ACCOUNT, g["ids"])
+        ids = [i for i in g["ids"] if i in current]  # drop messages that no longer exist
+        touched: set[str] = set()
+        for lbl in add:
+            hit = [i for i in ids if lbl not in current[i]]
+            changes["add"].setdefault(lbl, []).extend(hit)
+            touched.update(hit)
+        for lbl in rem:
+            hit = [i for i in ids if lbl in current[i]]
+            changes["remove"].setdefault(lbl, []).extend(hit)
+            touched.update(hit)
+        if touched:
+            gmail.batch_modify(svc, sorted(touched), add, rem)
+        for i in touched:
+            store.set_labels(con, gmail.ACCOUNT, i, (current[i] | set(add)) - set(rem))
+        touched_total += len(touched)
+        unchanged += len(ids) - len(touched)
+    return changes, touched_total, unchanged
 
 
 # ---------------------------------------------------------------- tools
@@ -357,12 +419,7 @@ def preview_action(
     ).fetchall()
     sample = con.execute(f"SELECT * FROM messages m WHERE {where} ORDER BY m.date DESC LIMIT 10", params).fetchall()
 
-    plan_id = secrets.token_hex(4)
-    con.execute(
-        "INSERT INTO plans(id,created,account,description,ids,add_labels,remove_labels) VALUES(?,?,?,?,?,?,?)",
-        (plan_id, int(time.time()), gmail.ACCOUNT, clean(description, 200), store.dumps(ids), store.dumps(add), store.dumps(rem)),
-    )
-    con.commit()
+    plan_id = _create_plan(con, description, [{"ids": ids, "add": add, "remove": rem}])
     return {
         "note": UNTRUSTED,
         "plan_id": plan_id,
@@ -390,30 +447,16 @@ def apply_action(plan_id: str) -> dict:
             gmail.sync(svc, con)  # incremental: refrescar etiquetas antes de calcular cambios reales
         except Exception:
             pass
-    ids = store.loads(plan["ids"])
-    add, rem = store.loads(plan["add_labels"]), store.loads(plan["remove_labels"])
-    current = store.get_labels_of(con, gmail.ACCOUNT, ids)
-    ids = [i for i in ids if i in current]  # descartar los que ya no existen
-
-    # Registrar solo los cambios efectivos para que undo sea exacto.
-    changes = {"add": {}, "remove": {}}
-    for lbl in add:
-        changes["add"][lbl] = [i for i in ids if lbl not in current[i]]
-    for lbl in rem:
-        changes["remove"][lbl] = [i for i in ids if lbl in current[i]]
-    touched = sorted({i for v in changes["add"].values() for i in v} | {i for v in changes["remove"].values() for i in v})
-
-    if touched:
-        gmail.batch_modify(svc, touched, add, rem)
-    for i in touched:
-        store.set_labels(con, gmail.ACCOUNT, i, (current[i] | set(add)) - set(rem))
+    if plan["kind"] != "labels":
+        raise ValueError(f"Unknown plan kind '{plan['kind']}'.")
+    changes, touched, unchanged = _apply_label_groups(svc, con, _plan_groups(plan))
     con.execute("UPDATE plans SET applied=1 WHERE id=?", (plan_id,))
     cur = con.execute(
         "INSERT INTO actions(plan_id,ts,account,description,changes) VALUES(?,?,?,?,?)",
         (plan_id, int(time.time()), gmail.ACCOUNT, plan["description"], store.dumps(changes)),
     )
     con.commit()
-    return {"action_id": cur.lastrowid, "messages_changed": len(touched), "already_in_target_state": len(ids) - len(touched)}
+    return {"action_id": cur.lastrowid, "messages_changed": touched, "already_in_target_state": unchanged}
 
 
 def list_actions(limit: int = 20) -> dict:
@@ -475,11 +518,39 @@ READ_TOOLS = [
 WRITE_TOOLS = [(create_labels, _WRITE), (apply_action, _WRITE), (undo_action, _WRITE)]
 
 
+def _http_error_text(e: HttpError) -> str:
+    try:
+        reason = store.loads(e.content or b"{}").get("error", {}).get("message", "")
+    except Exception:
+        reason = ""
+    return f"Gmail API error {e.resp.status}" + (f": {clean(reason, 200)}" if reason else "")
+
+
+def _friendly_errors(fn):
+    """Turns expected failures into ToolError so the client sees the real message.
+
+    MCP shows only a generic 'Error executing tool X' for any other exception (and logs
+    the traceback): that stays the behavior for real bugs."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except (ValueError, gmail.AuthRequired, gmail.SyncBusy) as e:
+            raise ToolError(str(e)) from e
+        except HttpError as e:
+            raise ToolError(_http_error_text(e)) from e
+
+    return wrapper
+
+
 def build_server(allow_write: bool = True, **kwargs) -> MCPServer:
     """Crea el servidor MCP. kwargs se pasan a MCPServer (p.ej. auth y token_verifier en modo remoto)."""
-    s = MCPServer("email-mcp", instructions=INSTRUCTIONS, **kwargs)
+    s = MCPServer("safe-mail-mcp", instructions=INSTRUCTIONS, **kwargs)
     for fn, ann in READ_TOOLS + (WRITE_TOOLS if allow_write else []):
-        s.add_tool(fn, annotations=ann)
+        s.add_tool(_friendly_errors(fn), annotations=ann)
     return s
 
 

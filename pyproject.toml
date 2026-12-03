@@ -1,7 +1,7 @@
 [project]
-name = "email-mcp"
+name = "safe-mail-mcp"
 version = "0.1.0"
-description = "MCP para organizar Gmail/Outlook usando solo metadatos (nunca el cuerpo del correo)"
+description = "Metadata-only MCP server for organizing Gmail and Outlook with Claude: rules, labels, filters and cleanup — every change previewed, confirmed and undoable. Never reads bodies, never sends mail."
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.3,<3",
@@ -12,11 +12,21 @@ dependencies = [
 ]
 
 [project.scripts]
-email-mcp = "email_mcp.cli:main"
+safe-mail-mcp = "safe_mail_mcp.cli:main"
+email-mcp = "safe_mail_mcp.cli:main"  # alias: the Pi deployment and older configs use it
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/email_mcp"]
+packages = ["src/safe_mail_mcp"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -4,7 +4,8 @@ import json
 import os
 import sqlite3
 
-from .config import DB_PATH, ensure_dir
+from . import config
+from .config import ensure_dir
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages(
@@ -54,13 +55,32 @@ COLUMNS = [
 
 def connect() -> sqlite3.Connection:
     ensure_dir()
-    con = sqlite3.connect(DB_PATH, timeout=30)
+    con = sqlite3.connect(config.DB_PATH, timeout=30)
     con.row_factory = sqlite3.Row
     # WAL: Claude puede leer el índice mientras el sync de la terminal escribe.
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(SCHEMA)
-    os.chmod(DB_PATH, 0o600)
+    _migrate(con)
+    os.chmod(config.DB_PATH, 0o600)
     return con
+
+
+# Columns added after the first release: (table, column, SQL definition).
+MIGRATIONS = [
+    # kind: what apply_action does with the plan ('labels' for now).
+    # groups: JSON list of {"ids": [...], "add": [...], "remove": [...]}; lets one plan give
+    # different messages different changes (rules engine). Legacy plans use ids/add_labels/remove_labels.
+    ("plans", "kind", "TEXT NOT NULL DEFAULT 'labels'"),
+    ("plans", "groups", "TEXT"),
+]
+
+
+def _migrate(con) -> None:
+    for table, col, ddl in MIGRATIONS:
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        if col not in have:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    con.commit()
 
 
 def get_state(con, key, default=None):

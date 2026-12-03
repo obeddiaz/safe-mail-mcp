@@ -76,7 +76,7 @@ def _sync_loop(interval: int) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(prog="email-mcp")
+    p = argparse.ArgumentParser(prog="safe-mail-mcp")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("auth", help="Iniciar sesión (abre el navegador)").add_argument("provider", choices=["gmail"])
     sub.add_parser("sync", help="Sincronización completa con progreso").add_argument("provider", choices=["gmail"])

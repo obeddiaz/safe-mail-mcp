@@ -29,7 +29,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from .server import build_server
 
-log = logging.getLogger("email_mcp.remote")
+log = logging.getLogger("safe_mail_mcp.remote")
 ALGORITHMS = ["RS256", "RS384", "RS512", "ES256", "ES384", "PS256", "EdDSA"]
 
 

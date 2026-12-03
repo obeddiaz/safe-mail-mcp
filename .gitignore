@@ -1,9 +1,11 @@
 *credentials*.json
 *token*.json
 *.sqlite3
+*.sqlite3-*
 .venv/
 __pycache__/
 deploy/pi/pocket-id/.env
 deploy/pi/pocket-id/data/
 deploy/pi/email-mcp/.env
 deploy/pi/email-mcp/data/
+.pytest_cache/
